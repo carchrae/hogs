@@ -7,7 +7,37 @@ const ARENA_R = 12;      // clearing the player can walk in
 const SPAWN_R = 17;      // hogs appear here, inside the tree line
 const ESCAPE_R = 15.2;   // a hog carrying a kid past this radius gets away
 const KID_TETHER = 5.5;  // kids never stray further than this from the fire
-const MAG_SIZE = 6;
+const MAX_GUN_LEVEL = 5;
+const LEVEL_KILLS = [3, 7, 12, 18];   // kills with the current gun needed for levels 2..5
+const TRACER_COLORS = [0xffd27a, 0xffb347, 0xff7a3c, 0x7ad7ff, 0xd58bff];
+
+// One gun per wave, in order. Times are seconds, angles radians.
+//   fan: angle between neighbouring pellets   jitter: random spread   bloom: spread added per shot
+//   shellTime: reload one round at a time (can be interrupted)   magTime: swap the whole magazine
+//   snd: [volume, length, filter start Hz, filter end Hz, thump Hz]
+const WEAPONS = [
+    { name: 'Pump Shotgun', mag: 6, pellets: 7, fan: 0.05, jitter: 0.03, bloom: 0, dmg: 1, cd: 0.5, shellTime: 0.3,
+      range: 13, speed: 46, pierce: 0, kick: 1, knock: 1.8, pump: true, snd: [0.7, 0.3, 3200, 300, 140],
+      look: { accent: 0xc98a3a, barrels: 2, len: 1.0, r: 0.035, wood: 0x6b4226 } },
+    { name: 'Lever Rifle', mag: 8, pellets: 1, fan: 0, jitter: 0.006, bloom: 0.02, dmg: 5, cd: 0.3, shellTime: 0.2,
+      range: 26, speed: 80, pierce: 2, kick: 0.7, knock: 3.5, snd: [0.6, 0.22, 6000, 900, 190],
+      look: { accent: 0xe8d39a, barrels: 1, len: 1.25, r: 0.03, wood: 0x7a4a26 } },
+    { name: 'Auto Shotgun', mag: 8, pellets: 7, fan: 0.055, jitter: 0.035, bloom: 0.01, dmg: 1.2, cd: 0.23, magTime: 1.4,
+      range: 13, speed: 46, pierce: 0, kick: 0.8, knock: 1.8, snd: [0.65, 0.24, 3000, 350, 130],
+      look: { accent: 0xe2603a, barrels: 1, len: 0.9, r: 0.05, wood: 0x2b2d33, drum: true } },
+    { name: 'Hog Chopper', mag: 40, pellets: 1, fan: 0, jitter: 0.018, bloom: 0.01, dmg: 2.1, cd: 0.07, magTime: 1.4,
+      range: 18, speed: 60, pierce: 0, kick: 0.3, knock: 0.9, snd: [0.4, 0.1, 4500, 1200, 220],
+      look: { accent: 0x4fb0c6, barrels: 1, len: 0.7, r: 0.035, wood: 0x6b4226, drum: true } },
+    { name: 'Boar Buster', mag: 5, pellets: 1, fan: 0, jitter: 0.004, bloom: 0.03, dmg: 18, cd: 0.5, shellTime: 0.34,
+      range: 30, speed: 90, pierce: 99, kick: 1.8, knock: 7, snd: [0.9, 0.45, 2400, 120, 90],
+      look: { accent: 0xb388eb, barrels: 1, len: 1.3, r: 0.06, wood: 0x4a2f1c } },
+    { name: 'Grenade Launcher', mag: 6, pellets: 1, fan: 0, jitter: 0.01, bloom: 0, dmg: 0, blast: { r: 3.3, dmg: 9 }, cd: 0.5, shellTime: 0.35,
+      range: 15, speed: 30, pierce: 0, kick: 1.1, knock: 0, snd: [0.45, 0.16, 700, 200, 240],
+      look: { accent: 0x8ac926, barrels: 1, len: 0.7, r: 0.09, wood: 0x3d4a2c, drum: true } },
+    { name: 'Minigun', mag: 150, pellets: 1, fan: 0, jitter: 0.035, bloom: 0.004, dmg: 1.8, cd: 0.04, magTime: 2.2,
+      range: 20, speed: 65, pierce: 1, kick: 0.22, knock: 0.9, snd: [0.35, 0.07, 5000, 1500, 260],
+      look: { accent: 0xffd84a, barrels: 6, len: 1.0, r: 0.022, wood: 0x2b2d33 } }
+];
 const KID_HP = 3;         // pellets a kid can take from the player before going down
 const TAU = Math.PI * 2;
 
@@ -133,14 +163,40 @@ function buildFarmer() {
     part(GEO.cyl, straw, upper, 0, 1.88, 0, 1.0, 0.04, 1.0);
     part(GEO.cyl, straw, upper, 0, 2.0, 0, 0.5, 0.24, 0.5);
     part(GEO.cyl, shirt, upper, 0, 1.925, 0, 0.53, 0.06, 0.53);
-    const gun = new THREE.Group();
-    gun.position.set(0.14, 1.2, 0.28);
+    const gun = new THREE.Group();   // holder; the current weapon model is swapped in by setGun
+    gun.position.set(0.2, 1.25, 0.45);
     upper.add(gun);
-    const metal = mat(0x30353c, { roughness: 0.5, metalness: 0.6 });
-    part(GEO.cyl, metal, gun, -0.035, 0, 0.5, 0.07, 1.0, 0.07).rotation.x = Math.PI / 2;
-    part(GEO.cyl, metal, gun, 0.035, 0, 0.5, 0.07, 1.0, 0.07).rotation.x = Math.PI / 2;
-    part(GEO.box, mat(0x6b4226), gun, 0, -0.05, -0.18, 0.1, 0.17, 0.5);
     g.userData = { inner, upper, legL, legR, gun };
+    return g;
+}
+
+// A gun pointing +Z with its grip at the origin. look comes from WEAPONS.
+// fat thickens the barrels so the gun still reads from the top-down camera.
+function buildGun(look, fat = 1) {
+    const g = new THREE.Group();
+    const metal = mat(0x8a94a3, { roughness: 0.4, metalness: 0.5 }), wood = mat(look.wood), accent = mat(look.accent);
+    const L = look.len, r = look.r * fat;
+    if (look.barrels === 6) {
+        for (let i = 0; i < 6; i++) {
+            const a = i / 6 * TAU;
+            part(GEO.cyl, metal, g, Math.cos(a) * 0.055 * fat, Math.sin(a) * 0.055 * fat, L / 2 + 0.1, r * 2, L, r * 2).rotation.x = Math.PI / 2;
+        }
+        part(GEO.cyl, accent, g, 0, 0, 0.22, 0.17 * fat, 0.14, 0.17 * fat).rotation.x = Math.PI / 2;
+        part(GEO.cyl, accent, g, 0, 0, L, 0.16 * fat, 0.04, 0.16 * fat).rotation.x = Math.PI / 2;
+    } else {
+        for (let i = 0; i < look.barrels; i++) {
+            part(GEO.cyl, metal, g, (i - (look.barrels - 1) / 2) * r * 2.1, 0, L / 2 + 0.05, r * 2, L, r * 2).rotation.x = Math.PI / 2;
+        }
+    }
+    part(GEO.box, accent, g, 0, -0.01, 0.05, 0.09 * fat, 0.085, 0.3);
+    part(GEO.box, wood, g, 0, -0.05, -0.22, 0.07 * fat, 0.12, 0.36);
+    part(GEO.box, wood, g, 0, -0.05, 0.36, 0.08 * fat, 0.05, 0.26);
+    if (look.drum) part(GEO.cyl, accent, g, 0, -0.13, 0.12, 0.17 * fat, 0.07 * fat, 0.17 * fat).rotation.z = Math.PI / 2;
+    const flash = part(GEO.cone, glow(0xffe07a, { transparent: true, opacity: 0.9 }), g, 0, 0, L + 0.25, 0.26, 0.46, 0.26);
+    flash.rotation.x = Math.PI / 2;
+    flash.castShadow = false;
+    flash.visible = false;
+    g.userData.flash = flash;
     return g;
 }
 
@@ -305,14 +361,57 @@ class Sound {
         osc.connect(gain); gain.connect(this.master);
         osc.start(t); osc.stop(t + dur + 0.02);
     }
-    shot() { this.burst(0.7, 0.3, 3200, 300); this.tone(0.6, 0.18, 140, 40); }
+    shot(snd) { this.burst(snd[0], snd[1], snd[2], snd[3]); this.tone(snd[0] * 0.85, Math.min(0.2, snd[1]), snd[4], snd[4] * 0.3); }
+    hit() {
+        const now = performance.now();
+        if (now - (this.lastHit || 0) < 45) return;
+        this.lastHit = now;
+        this.tone(0.1, 0.035, 1900, 1400, 'square');
+    }
+    kill() { this.tone(0.22, 0.1, 620, 240, 'triangle'); }
+    shellIn() { this.burst(0.2, 0.035, 2400, 1200, 'bandpass'); }
+    levelUp() { [520, 660, 880].forEach((f, i) => this.tone(0.22, 0.14, f, f * 1.02, 'triangle', i * 0.08)); }
     click() { this.burst(0.25, 0.04, 3000, 1500, 'highpass'); }
     pump() { this.click(); setTimeout(() => this.burst(0.2, 0.07, 1800, 700, 'bandpass'), 110); }
-    boom() { this.burst(1.0, 0.9, 1800, 60); this.tone(0.9, 0.6, 90, 25); }
+    boom(v = 1) { this.burst(v, 0.9 * v, 1800, 60); this.tone(0.9 * v, 0.6 * v, 90, 25); }
     pickup() { this.tone(0.25, 0.12, 520, 780, 'triangle'); this.tone(0.25, 0.18, 780, 1170, 'triangle', 0.09); }
     rescue() { this.tone(0.2, 0.12, 660, 660, 'triangle'); this.tone(0.2, 0.2, 990, 990, 'triangle', 0.1); }
     lost() { this.tone(0.35, 0.5, 330, 110, 'sawtooth'); }
     oof() { this.tone(0.4, 0.2, 180, 70, 'square'); }
+    // Voices for the kids: up to five different English voices from the browser, skipping novelty ones.
+    kidVoices() {
+        const synth = window.speechSynthesis;
+        const all = synth.getVoices();
+        if (this.voices && this.voiceCount === all.length) return this.voices;
+        const novelty = /albert|bad news|bahh|bells|boing|bubbles|cellos|good news|jester|organ|superstar|trinoids|whisper|wobble|zarvox|eloquence/i;
+        const en = all.filter(v => /^en/i.test(v.lang) && !novelty.test(v.name));
+        const step = Math.max(1, Math.floor(en.length / 5));
+        this.voices = en.length ? [0, 1, 2, 3, 4].map(i => en[(i * step) % en.length]) : [];
+        this.voiceCount = all.length;
+        return this.voices;
+    }
+    // A carried kid shouting: a spoken line from the browser's speech voices, over a short synthesized yelp.
+    shout(kidIndex) {
+        if (this.muted) return;
+        const i = kidIndex % 5;
+        const base = 700 + i * 80;
+        this.tone(0.1, 0.16, base, base * 1.5, 'triangle');
+        this.tone(0.1, 0.3, base * 1.5, base * 0.8, 'triangle', 0.15);
+        const synth = window.speechSynthesis;
+        if (!synth || !window.SpeechSynthesisUtterance) return;
+        if (synth.speaking || synth.pending) return;   // one line at a time, never queued up
+        const plain = ['Help!', 'Help!', 'Help!', 'No!', 'Argh!'];   // Help! is listed three times so it comes up most
+        const funny = ["But I'm a vegetarian!", "I'm not even tasty!", 'Take my brother instead!',
+            'I have homework to do!', 'Bad piggy! Bad piggy!', 'Mommy, help!', 'I only had one hot dog!'];
+        const u = new SpeechSynthesisUtterance(pick(Math.random() < 0.35 ? funny : plain));
+        const voice = this.kidVoices()[i];
+        if (voice) u.voice = voice;
+        u.pitch = [1.35, 1.5, 1.65, 1.8, 1.95][i] + rand(-0.08, 0.05);
+        u.rate = rand(0.92, 1.08);
+        u.volume = 0.5;
+        synth.speak(u);
+    }
+    hush() { if (window.speechSynthesis) window.speechSynthesis.cancel(); }
 }
 
 // ---------------------------------------------------------------- game
@@ -328,6 +427,11 @@ class Game {
         this.keys = {};
         this.mouse = new THREE.Vector2(0, 0.3);
         this.firing = false;
+        this.fireBuffer = 0;
+        this.sway = 0;       // first-person gun lag behind mouse movement
+        this.kick = 0;       // first-person camera recoil
+        this.hitT = 0;       // hit marker timer
+        this.hitKill = false;
         this.aim = new THREE.Vector3(0, 0, -5);
         this.shake = 0;
         this.sound = new Sound();
@@ -527,14 +631,15 @@ class Game {
         // First-person shotgun, attached to the camera
         scene.add(this.camera);
         const vm = new THREE.Group();
-        const steel = mat(0x30353c, { roughness: 0.45, metalness: 0.7 }), wood = mat(0x6b4226);
-        for (const x of [-0.02, 0.02]) part(GEO.cyl, steel, vm, x, 0, -0.55, 0.036, 0.6, 0.036).rotation.x = Math.PI / 2;
-        part(GEO.box, steel, vm, 0, -0.012, -0.2, 0.08, 0.065, 0.16);
-        part(GEO.box, wood, vm, 0, -0.04, -0.5, 0.075, 0.04, 0.24);
-        part(GEO.box, wood, vm, 0, -0.05, -0.06, 0.06, 0.09, 0.16).rotation.x = -0.25;
-        part(GEO.sphere, mat(0xe8b48a), vm, -0.01, -0.065, -0.5, 0.085, 0.06, 0.11);
-        part(GEO.limb, mat(0xb3402f), vm, -0.03, -0.08, -0.48, 0.065, 0.45, 0.065).rotation.set(0.5, 0, -1.0);
-        vm.traverse(o => { o.castShadow = false; });
+        this.vmGun = new THREE.Group();   // holder; the current weapon model is swapped in by setGun
+        this.vmGun.position.z = -0.22;
+        this.vmGun.rotation.y = Math.PI;
+        this.vmGun.scale.setScalar(0.6);
+        vm.add(this.vmGun);
+        part(GEO.sphere, mat(0xe8b48a), vm, -0.01, -0.065, -0.44, 0.085, 0.06, 0.11).castShadow = false;
+        const sleeve = part(GEO.limb, mat(0xb3402f), vm, -0.03, -0.08, -0.42, 0.065, 0.45, 0.065);
+        sleeve.rotation.set(0.5, 0, -1.0);
+        sleeve.castShadow = false;
         vm.visible = false;
         this.camera.add(vm);
         this.viewModel = vm;
@@ -550,8 +655,9 @@ class Game {
         scene.add(this.reticle);
 
         this.pelletGeo = new THREE.BoxGeometry(0.05, 0.05, 0.9);
+        this.tracerMats = TRACER_COLORS.map(c => glow(c));
         this.particleMats = {
-            blood: mat(0x8f1d1d), dust: mat(0x8d7c5c), spark: glow(0xffd27a), ember: glow(0xff8a3c), smoke: mat(0x555555)
+            blood: mat(0x8f1d1d), dust: mat(0x8d7c5c), spark: glow(0xffd27a), brass: mat(0xd9b24a, { roughness: 0.4, metalness: 0.7 }), ember: glow(0xff8a3c), smoke: mat(0x555555)
         };
     }
 
@@ -598,12 +704,6 @@ class Game {
             kids.appendChild(s);
             this.kidIcons.push(s);
         }
-        for (let i = 0; i < MAG_SIZE; i++) {
-            const s = document.createElement('div');
-            s.className = 'shell';
-            shells.appendChild(s);
-            this.shellIcons.push(s);
-        }
         this.$('startBtn').addEventListener('click', () => this.start('top'));
         this.$('startFpsBtn').addEventListener('click', () => this.start('fps'));
         this.$('restartBtn').addEventListener('click', () => this.start(this.mode));
@@ -617,9 +717,10 @@ class Game {
             if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) e.preventDefault();
             if (e.repeat) return;
             this.keys[e.code] = true;
+            if (e.code === 'Space') this.fireBuffer = 0.25;
             if (e.code === 'KeyR') this.reload();
             if (e.code === 'KeyP' || e.code === 'Escape') this.togglePause();
-            if (e.code === 'KeyM') this.sound.muted = !this.sound.muted;
+            if (e.code === 'KeyM') { this.sound.muted = !this.sound.muted; this.sound.hush(); }
             if (e.code === 'Enter' && (this.state === 'menu' || this.state === 'over')) this.start(this.mode);
         });
         window.addEventListener('keyup', e => { this.keys[e.code] = false; });
@@ -627,6 +728,7 @@ class Game {
         window.addEventListener('mousemove', e => {
             this.mouse.set(e.clientX / window.innerWidth * 2 - 1, -(e.clientY / window.innerHeight) * 2 + 1);
             if (this.fpsView && this.state === 'playing' && this.player.stun <= 0) {
+                this.sway = clamp(this.sway + (e.movementX || 0) * 0.0005, -0.12, 0.12);
                 this.player.rot -= (e.movementX || 0) * 0.0023;
                 this.pitch = clamp(this.pitch - (e.movementY || 0) * 0.0023, -1.15, 1.15);
             }
@@ -640,6 +742,7 @@ class Game {
             if (e.button !== 0) return;
             if (this.fpsView && this.state === 'playing' && !document.pointerLockElement) this.lockPointer();
             this.firing = true;
+            this.fireBuffer = 0.25;   // remember the click briefly so it can interrupt a reload or land right after the cooldown
         });
         window.addEventListener('mouseup', () => { this.firing = false; });
         el.addEventListener('contextmenu', e => e.preventDefault());
@@ -667,9 +770,11 @@ class Game {
             this.kids.push(kid);
         }
         Object.assign(this.player, {
-            x: 0, z: 3.6, rot: Math.PI, kx: 0, kz: 0, stun: 0, cooldown: 0, shells: MAG_SIZE,
-            reloading: 0, rapid: 0, walk: 0, recoil: 0, moving: false
+            x: 0, z: 3.6, rot: Math.PI, kx: 0, kz: 0, stun: 0, cooldown: 0, shells: 0,
+            reloading: false, reloadT: 0, rapid: 0, walk: 0, recoil: 0, moving: false,
+            gun: 0, level: 1, gunKills: 0, bloom: 0, flashT: 0, dip: 0
         });
+        this.setGun(0, 1);
         this.score = 0; this.combo = 0; this.comboT = 0;
         this.wave = 0; this.intermission = 1.6; this.spawnT = 0; this.gruntT = 3;
         this.syncMeshes(0);
@@ -729,6 +834,7 @@ class Game {
         else if (this.state === 'paused') this.state = 'playing';
         else return;
         this.firing = false;
+        this.sound.hush();
         this.$('pauseScreen').classList.toggle('hidden', this.state !== 'paused');
         if (this.fpsView) {
             if (this.state === 'playing') this.lockPointer();
@@ -741,6 +847,7 @@ class Game {
         this.firing = false;
         this.reticle.visible = false;
         if (document.pointerLockElement) document.exitPointerLock();
+        this.sound.hush();
         let best = 0;
         try { best = +localStorage.getItem(this.bestKey()) || 0; } catch (e) { /* storage unavailable */ }
         const isBest = this.score > best;
@@ -769,8 +876,11 @@ class Game {
         }
         this.queue = q;
         this.spawnT = 0.8;
-        const note = n === 2 ? 'Piglets are quick' : n === 3 ? 'Boars take a beating' : 'Here they come';
-        this.banner('Wave ' + n, note);
+        // A better gun every wave; past the end of the list the last gun starts at a higher level.
+        const last = WEAPONS.length - 1;
+        this.setGun(Math.min(n - 1, last), clamp(n - last, 1, MAX_GUN_LEVEL));
+        const gun = WEAPONS[this.player.gun].name;
+        this.banner('Wave ' + n, n === 1 ? 'Here they come' : n - 1 <= last ? 'New gun: ' + gun : gun + ' level ' + this.player.level);
     }
 
     banner(title, sub) {
@@ -819,7 +929,7 @@ class Game {
         const h = {
             type, cfg, mesh: buildHog(type),
             x: Math.cos(a) * SPAWN_R, z: Math.sin(a) * SPAWN_R,
-            r: 0.5 * cfg.scale, hp: cfg.hp, speed: cfg.speed * speedUp * rand(0.9, 1.1),
+            r: 0.5 * cfg.scale, hp: cfg.hp * (1 + Math.min(this.wave - 1, 12) * 0.15), speed: cfg.speed * speedUp * rand(0.9, 1.1),
             kx: 0, kz: 0, stagger: 0, punch: 0, hitCd: 0, retarget: 0, target: null, carrying: null,
             phase: rand(0, TAU), zigF: rand(1.5, 3), side: Math.random() < 0.5 ? -1 : 1
         };
@@ -867,39 +977,116 @@ class Game {
     }
 
     // ------------------------------------------------------------ player
+    // Current weapon with the level bonuses applied.
+    gunStats() {
+        const p = this.player, w = WEAPONS[p.gun], up = p.level - 1;
+        return {
+            w,
+            dmg: w.dmg * (1 + 0.18 * up),
+            blastDmg: w.blast ? w.blast.dmg * (1 + 0.18 * up) : 0,
+            cd: w.cd * (1 - 0.07 * up),
+            pellets: w.pellets + (w.pellets > 1 ? up : 0),
+            reloadMul: 1 + 0.15 * up
+        };
+    }
+
+    setGun(index, level) {
+        const p = this.player, w = WEAPONS[index];
+        p.gun = index;
+        p.level = level;
+        p.gunKills = level > 1 ? LEVEL_KILLS[level - 2] : 0;
+        p.shells = w.mag;
+        p.reloading = false;
+        p.bloom = 0;
+        // Swap the models
+        const holders = [p.mesh.userData.gun, this.vmGun];
+        this.gunFlashes = [];
+        holders.forEach((h, i) => {
+            while (h.children.length) h.remove(h.children[0]);
+            const g = buildGun(w.look, i === 0 ? 2 : 1);
+            if (i === 0) g.scale.setScalar(1.35);
+            if (i === 1) g.traverse(o => { o.castShadow = false; });
+            h.add(g);
+            this.gunFlashes.push(g.userData.flash);
+        });
+        // Ammo display: icons for small magazines, a number for big ones
+        const box = this.$('shells');
+        box.innerHTML = '';
+        this.shellIcons = [];
+        if (w.mag <= 10) {
+            for (let i = 0; i < w.mag; i++) {
+                const el = document.createElement('div');
+                el.className = 'shell';
+                box.appendChild(el);
+                this.shellIcons.push(el);
+            }
+        }
+        this.$('ammoCount').style.display = w.mag <= 10 ? 'none' : 'block';
+        this.$('gunName').textContent = w.name;
+    }
+
     reload() {
-        const p = this.player;
-        if (this.state !== 'playing' || p.reloading > 0 || p.shells === MAG_SIZE) return;
-        p.reloading = 1.25;
+        const p = this.player, s = this.gunStats(), w = s.w;
+        if (this.state !== 'playing' || p.reloading || p.shells >= w.mag) return;
+        p.reloading = true;
+        p.reloadT = (w.shellTime ? w.shellTime + 0.18 : w.magTime) / s.reloadMul;
         this.sound.click();
     }
 
     shoot() {
-        const p = this.player;
+        const p = this.player, s = this.gunStats(), w = s.w;
         const rapid = p.rapid > 0;
-        if (!rapid && p.shells <= 0) { this.reload(); return; }
+        if (!rapid && p.shells <= 0) {
+            if (this.fireBuffer > 0) this.sound.click();
+            this.reload();
+            return;
+        }
+        p.reloading = false;
+        this.fireBuffer = 0;
         if (!rapid) p.shells--;
-        p.cooldown = rapid ? 0.17 : 0.46;
-        p.recoil = 1;
-        this.shake = Math.max(this.shake, 0.22);
+        p.cooldown = s.cd * (rapid ? 0.45 : 1);
+        p.recoil = clamp(0.35 + w.kick * 0.65, 0, 1.5);
+        p.flashT = 0.05;
+        this.kick += w.kick * 0.035;
+        this.shake = Math.max(this.shake, 0.08 + 0.15 * w.kick);
         const fx = Math.sin(p.rot), fz = Math.cos(p.rot);
+        // Recoil shoves the farmer back a little.
+        p.kx -= fx * w.kick * 0.8; p.kz -= fz * w.kick * 0.8;
         const mx = p.x + fx * 1.15, mz = p.z + fz * 1.15;
         this.flash.color.setHex(0xffd27a);
         this.flash.position.set(mx, 1.2, mz);
-        this.flash.intensity = 7;
+        this.flash.intensity = 3 + w.kick * 4;
         this.flash.distance = 14;
-        this.burst(mx, 1.1, mz, 5, 'spark', 5, 0.18, 0.09, fx, fz);
-        this.burst(mx, 1.1, mz, 2, 'smoke', 0.6, 0.6, 0.16);
-        for (let i = 0; i < 7; i++) {
-            const a = p.rot + (i - 3) * 0.05 + rand(-0.03, 0.03);
-            const mesh = new THREE.Mesh(this.pelletGeo, this.particleMats.spark);
+        if (w.kick > 0.5) {
+            this.burst(mx, 1.1, mz, 4, 'spark', 5, 0.18, 0.09, fx, fz);
+            this.burst(mx, 1.1, mz, 2, 'smoke', 0.6, 0.6, 0.16);
+        }
+        // Eject a casing to the right
+        this.burst(p.x - fz * 0.35 + fx * 0.5, 1.2, p.z + fx * 0.35 + fz * 0.5, 1, 'brass', 2.2, 0.9, 0.07, -fz * 0.8, fx * 0.8);
+
+        const y = this.fpsView ? 1.3 : 1.0;
+        for (let i = 0; i < s.pellets; i++) {
+            const a = p.rot + (i - (s.pellets - 1) / 2) * w.fan + rand(-1, 1) * (w.jitter + p.bloom);
+            let mesh;
+            if (w.blast) {
+                mesh = new THREE.Mesh(GEO.sphere, mat(0x3d4a2c));
+                mesh.scale.setScalar(0.28);
+            } else {
+                mesh = new THREE.Mesh(this.pelletGeo, this.tracerMats[p.level - 1]);
+                const thick = 0.8 + w.dmg * 0.12;
+                mesh.scale.set(thick, thick, 0.7 + w.speed / 50);
+            }
             mesh.rotation.y = a;
             this.scene.add(mesh);
-            this.pellets.push({ x: p.x + fx * 0.3, z: p.z + fz * 0.3, y: this.fpsView ? 1.3 : 1.0, dx: Math.sin(a), dz: Math.cos(a), left: 13, speed: rand(42, 50), mesh });
+            this.pellets.push({
+                x: p.x + fx * 0.3, z: p.z + fz * 0.3, y, dx: Math.sin(a), dz: Math.cos(a),
+                left: w.range, speed: w.speed * rand(0.93, 1.07), dmg: s.dmg, pierce: w.pierce, knock: w.knock,
+                blast: w.blast ? { r: w.blast.r, dmg: s.blastDmg } : null, hit: [], mesh
+            });
         }
-        this.sound.shot();
-        if (!rapid && p.shells === 0) p.reloading = 1.25 + p.cooldown;
-        else if (!rapid) setTimeout(() => this.sound.pump(), 160);
+        p.bloom = Math.min(0.09, p.bloom + w.bloom);
+        this.sound.shot(w.snd);
+        if (w.pump && !rapid && p.shells > 0) setTimeout(() => this.sound.pump(), 160);
     }
 
     updatePlayer(dt) {
@@ -916,7 +1103,7 @@ class Game {
                 const wx = -fz * ix - fx * iz, wz = fx * ix - fz * iz;
                 ix = wx; iz = wz;
             }
-            const speed = (p.reloading > 0 ? 5.2 : 6.2) * (this.fpsView ? 0.9 : 1);
+            const speed = (p.reloading ? 5.2 : 6.2) * (this.fpsView ? 0.9 : 1);
             p.x += ix / len * speed * dt;
             p.z += iz / len * speed * dt;
             p.walk += dt * 13;
@@ -933,15 +1120,39 @@ class Game {
 
         p.cooldown = Math.max(0, p.cooldown - dt);
         p.recoil = Math.max(0, p.recoil - dt * 6);
+        p.flashT = Math.max(0, p.flashT - dt);
+        p.bloom *= Math.exp(-4 * dt);
+        this.fireBuffer = Math.max(0, this.fireBuffer - dt);
+        this.kick *= Math.exp(-10 * dt);
+        this.sway *= Math.exp(-9 * dt);
+        this.hitT = Math.max(0, this.hitT - dt);
+        const w = WEAPONS[p.gun];
         if (p.rapid > 0) {
             p.rapid = Math.max(0, p.rapid - dt);
             if (p.rapid === 0) this.floatText('Rapid fire over', p.x, 2.2, p.z);
         }
-        if (p.reloading > 0) {
-            p.reloading -= dt;
-            if (p.reloading <= 0) { p.reloading = 0; p.shells = MAG_SIZE; this.sound.pump(); }
+        if (p.reloading) {
+            p.reloadT -= dt;
+            if (p.reloadT <= 0) {
+                if (w.shellTime) {
+                    // One round at a time, so the reload can be cut short to fire.
+                    p.shells++;
+                    this.sound.shellIn();
+                    if (p.shells >= w.mag) { p.reloading = false; this.sound.pump(); }
+                    else p.reloadT = w.shellTime / this.gunStats().reloadMul;
+                } else {
+                    p.shells = w.mag;
+                    p.reloading = false;
+                    this.sound.pump();
+                }
+            }
         }
-        if ((this.firing || k.Space) && p.cooldown <= 0 && p.stun <= 0 && (p.reloading <= 0 || p.rapid > 0)) this.shoot();
+        const wantFire = this.firing || k.Space || this.fireBuffer > 0;
+        if (wantFire && p.cooldown <= 0 && p.stun <= 0) {
+            if (p.rapid > 0 || !p.reloading) this.shoot();
+            else if (w.shellTime && p.shells > 0 && this.fireBuffer > 0) this.shoot();   // a fresh click interrupts the reload
+        }
+        if (!p.reloading && p.shells <= 0 && p.cooldown <= 0 && p.rapid <= 0) this.reload();
     }
 
     pushOut(e, radius, slide) {
@@ -970,35 +1181,54 @@ class Game {
             const b = this.pellets[i];
             const step = Math.min(b.speed * dt, b.left);
             const x1 = b.x + b.dx * step, z1 = b.z + b.dz * step;
-            let bestT = 2, hitHog = null, hitWall = false, hitKid = null;
-            for (const h of this.hogs) {
-                const t = segHit(b.x, b.z, x1, z1, h.x, h.z, h.r + 0.12);
-                if (t >= 0 && t < bestT) { bestT = t; hitHog = h; }
-            }
-            for (const o of this.obstacles) {
-                if (!o.bullets) continue;
-                const t = segHit(b.x, b.z, x1, z1, o.x, o.z, o.r * 0.9);
-                if (t >= 0 && t < bestT) { bestT = t; hitHog = null; hitWall = true; }
-            }
-            // Hard mode friendly fire: kids on foot can be hit too.
-            for (const k of this.kids) {
-                if (!this.hard || k.gone || k.state === 'carried') continue;
-                const t = segHit(b.x, b.z, x1, z1, k.x, k.z, 0.32);
-                if (t >= 0 && t < bestT) { bestT = t; hitHog = null; hitWall = false; hitKid = k; }
-            }
-            if (bestT <= 1) {
+            let done = false;
+            // A piercing round can hit several hogs in one step, so keep looking until nothing is left in the way.
+            for (let guard = 0; guard < 8 && !done; guard++) {
+                let bestT = 2, hitHog = null, hitWall = false, hitKid = null;
+                for (const h of this.hogs) {
+                    if (b.hit.includes(h)) continue;
+                    const t = segHit(b.x, b.z, x1, z1, h.x, h.z, h.r + 0.12);
+                    if (t >= 0 && t < bestT) { bestT = t; hitHog = h; }
+                }
+                for (const o of this.obstacles) {
+                    if (!o.bullets) continue;
+                    const t = segHit(b.x, b.z, x1, z1, o.x, o.z, o.r * 0.9);
+                    if (t >= 0 && t < bestT) { bestT = t; hitHog = null; hitWall = true; }
+                }
+                // Hard mode friendly fire: kids on foot can be hit too.
+                for (const k of this.kids) {
+                    if (!this.hard || b.blast || k.gone || k.state === 'carried' || b.hit.includes(k)) continue;
+                    const t = segHit(b.x, b.z, x1, z1, k.x, k.z, 0.32);
+                    if (t >= 0 && t < bestT) { bestT = t; hitHog = null; hitWall = false; hitKid = k; }
+                }
+                if (bestT > 1) break;
                 const hx = b.x + (x1 - b.x) * bestT, hz = b.z + (z1 - b.z) * bestT;
-                if (hitKid) this.damageKid(hitKid, hx, hz);
-                else if (this.hard && hitHog && hitHog.carrying && Math.random() < 0.12) this.damageKid(hitHog.carrying, hx, hz);
-                else if (hitHog) this.damageHog(hitHog, 1, b.dx, b.dz);
-                else if (hitWall) this.burst(hx, 0.9, hz, 2, 'spark', 2.5, 0.2, 0.07);
-                this.scene.remove(b.mesh);
-                this.pellets.splice(i, 1);
-                continue;
+                if (b.blast) {
+                    this.explode(hx, hz, b.blast.r, b.blast.dmg, false);
+                    done = true;
+                } else if (hitKid) {
+                    this.damageKid(hitKid, hx, hz);
+                    done = true;
+                } else if (hitWall) {
+                    this.burst(hx, 0.9, hz, 2, 'spark', 2.5, 0.2, 0.07);
+                    done = true;
+                } else {
+                    if (this.hard && hitHog.carrying && Math.random() < 0.12) this.damageKid(hitHog.carrying, hx, hz);
+                    else this.damageHog(hitHog, b.dmg, b.dx, b.dz, b.knock);
+                    if (b.pierce > 0) { b.pierce--; b.dmg *= 0.8; b.hit.push(hitHog); }
+                    else done = true;
+                }
             }
-            b.x = x1; b.z = z1; b.left -= step;
-            b.mesh.position.set(b.x, b.y, b.z);
-            if (b.left <= 0) {
+            if (!done) {
+                b.x = x1; b.z = z1; b.left -= step;
+                b.mesh.position.set(b.x, b.y, b.z);
+                if (b.left <= 0) {
+                    if (b.blast) this.explode(b.x, b.z, b.blast.r, b.blast.dmg, false);
+                    else if (Math.random() < 0.35) this.burst(b.x, 0.1, b.z, 1, 'dust', 1.2, 0.35, 0.1);
+                    done = true;
+                }
+            }
+            if (done) {
                 this.scene.remove(b.mesh);
                 this.pellets.splice(i, 1);
             }
@@ -1006,18 +1236,26 @@ class Game {
     }
 
     // ------------------------------------------------------------ hogs
-    damageHog(h, dmg, dx, dz) {
+    damageHog(h, dmg, dx, dz, knock = 1.8) {
         if (h.hp <= 0) return;
         h.hp -= dmg;
-        const push = 1.6 / h.cfg.scale;
+        const push = knock / h.cfg.scale;
         h.kx += dx * push; h.kz += dz * push;
-        h.stagger = 0.18;
+        h.stagger = 0.2;
         h.punch = 1;
+        this.hitT = 0.12;
+        this.hitKill = h.hp <= 0;
         this.burst(h.x, 0.7 * h.cfg.scale, h.z, 2, 'blood', 3, 0.5, 0.1, dx * 0.6, dz * 0.6);
-        if (h.hp <= 0) this.killHog(h, dx, dz);
+        if (h.hp <= 0) {
+            this.hitT = 0.22;
+            this.sound.kill();
+            this.killHog(h, dx, dz, knock);
+        } else {
+            this.sound.hit();
+        }
     }
 
-    killHog(h, dx, dz) {
+    killHog(h, dx, dz, knock = 1.8) {
         const i = this.hogs.indexOf(h);
         if (i < 0) return;
         this.hogs.splice(i, 1);
@@ -1039,7 +1277,18 @@ class Game {
         this.floatText('+' + pts, h.x, 1.6 * h.cfg.scale, h.z, mult > 1 ? 'big' : '');
         this.burst(h.x, 0.6, h.z, 9, 'blood', 4, 0.7, 0.13, dx * 0.5, dz * 0.5);
         this.burst(h.x, 0.2, h.z, 5, 'dust', 2.5, 0.6, 0.16);
-        this.corpses.push({ mesh: h.mesh, t: 0, vx: dx * 4, vz: dz * 4, scale: h.cfg.scale, spin: rand(-1, 1) });
+        const fling = (3 + knock * 1.2) / h.cfg.scale;
+        this.corpses.push({ mesh: h.mesh, t: 0, vx: dx * fling, vz: dz * fling, scale: h.cfg.scale, spin: rand(-1, 1) });
+        // Kills level the current gun up.
+        const p = this.player;
+        p.gunKills++;
+        if (p.level < MAX_GUN_LEVEL && p.gunKills >= LEVEL_KILLS[p.level - 1]) {
+            p.level++;
+            p.shells = WEAPONS[p.gun].mag;
+            p.reloading = false;
+            this.floatText(WEAPONS[p.gun].name + ' level ' + p.level + '!', p.x, 2.6, p.z, 'big');
+            this.sound.levelUp();
+        }
         this.sound.squeal(h.type === 'boar');
         if (h.type === 'boar') this.shake = Math.max(this.shake, 0.3);
         if (Math.random() < h.cfg.drop && this.pickups.length < 3 && Math.hypot(h.x, h.z) < ARENA_R) {
@@ -1181,9 +1430,10 @@ class Game {
             if (k.state === 'carried') {
                 k.helpT -= dt;
                 if (k.helpT <= 0) {
-                    k.helpT = 1.1;
+                    k.helpT = 1.8;
                     const h = this.hogs.find(o => o.carrying === k);
                     if (h) this.floatText('HELP!', h.x, 2.6, h.z, 'bad');
+                    this.sound.shout(k.i);
                 }
                 continue;
             }
@@ -1233,7 +1483,7 @@ class Game {
             if (taken) {
                 this.sound.pickup();
                 if (u.type === 'rapid') {
-                    p.rapid = 8; p.reloading = 0; p.shells = MAG_SIZE;
+                    p.rapid = 8; p.reloading = false; p.shells = WEAPONS[p.gun].mag;
                     this.floatText('RAPID FIRE!', p.x, 2.4, p.z, 'big');
                 } else {
                     this.explode(u.x, u.z);
@@ -1246,20 +1496,21 @@ class Game {
         }
     }
 
-    explode(x, z) {
-        this.floatText('KABOOM!', x, 2.6, z, 'big');
-        this.sound.boom();
-        this.shake = 1;
+    explode(x, z, r = 7, dmg = 12, big = true) {
+        if (big) this.floatText('KABOOM!', x, 2.6, z, 'big');
+        this.sound.boom(big ? 1 : 0.6);
+        this.shake = Math.max(this.shake, big ? 1 : 0.45);
         this.flash.color.setHex(0xff9a4a);
         this.flash.position.set(x, 2, z);
-        this.flash.intensity = 16;
-        this.flash.distance = 30;
-        this.burst(x, 0.6, z, 26, 'ember', 9, 0.8, 0.2);
-        this.burst(x, 0.4, z, 16, 'dust', 7, 0.9, 0.25);
-        this.burst(x, 0.8, z, 10, 'smoke', 3, 1.2, 0.4);
+        this.flash.intensity = big ? 16 : 9;
+        this.flash.distance = big ? 30 : 16;
+        const n = big ? 1 : 0.45;
+        this.burst(x, 0.6, z, Math.round(26 * n), 'ember', big ? 9 : 6, 0.8, 0.2);
+        this.burst(x, 0.4, z, Math.round(16 * n), 'dust', big ? 7 : 5, 0.9, 0.25);
+        this.burst(x, 0.8, z, Math.round(10 * n), 'smoke', 3, 1.2, 0.4);
         for (const h of this.hogs.slice()) {
             const dx = h.x - x, dz = h.z - z, d = Math.hypot(dx, dz) || 0.001;
-            if (d < 7) this.damageHog(h, d < 4.5 ? 12 : 4, dx / d * 2.5, dz / d * 2.5);
+            if (d < r) this.damageHog(h, d < r * 0.65 ? dmg : dmg * 0.35, dx / d, dz / d, 5);
         }
     }
 
@@ -1346,9 +1597,14 @@ class Game {
         this.kids.forEach((k, i) => {
             this.kidIcons[i].className = k.gone ? 'lost' : (k.state === 'carried' ? 'carried ' : '') + (k.hp < KID_HP ? 'hurt' + k.hp : '');
         });
-        const rapid = p.rapid > 0;
+        const rapid = p.rapid > 0, w = WEAPONS[p.gun];
         this.shellIcons.forEach((s, i) => s.classList.toggle('spent', !rapid && i >= p.shells));
-        this.$('ammoNote').textContent = rapid ? 'RAPID FIRE' : p.reloading > 0 ? 'RELOADING…' : p.shells === 0 ? 'PRESS R' : '';
+        if (!this.shellIcons.length) this.$('ammoCount').textContent = rapid ? '∞' : p.shells + ' / ' + w.mag;
+        this.$('ammoNote').textContent = rapid ? 'RAPID FIRE' : p.reloading ? 'RELOADING…' : '';
+        this.$('gunLevel').textContent = '★'.repeat(p.level) + '☆'.repeat(MAX_GUN_LEVEL - p.level);
+        const from = p.level > 1 ? LEVEL_KILLS[p.level - 2] : 0, to = LEVEL_KILLS[p.level - 1];
+        this.$('xpBar').style.width = (p.level >= MAX_GUN_LEVEL ? 100 : (p.gunKills - from) / (to - from) * 100) + '%';
+        this.$('crosshair').className = this.hitT > 0 ? (this.hitKill ? 'kill' : 'hit') : '';
         this.$('powerBar').style.width = rapid ? (p.rapid / 8 * 100) + '%' : '0';
         if (this.fpsView) this.drawMinimap();
     }
@@ -1403,8 +1659,13 @@ class Game {
         pu.inner.position.y = p.moving ? Math.abs(Math.sin(p.walk)) * 0.06 : Math.sin(t * 2.4) * 0.015;
         pu.inner.rotation.x = p.stun > 0 ? -0.5 : 0;
         pu.upper.rotation.x = -p.recoil * 0.16;
-        pu.gun.position.z = 0.28 - p.recoil * 0.16;
-        pu.gun.rotation.x = -p.recoil * 0.3 + (p.reloading > 0 && p.rapid <= 0 ? 0.7 : 0);
+        pu.gun.position.z = 0.45 - p.recoil * 0.2;
+        pu.gun.rotation.x = -p.recoil * 0.3 + p.dip * 0.7;
+        p.dip += ((p.reloading && p.rapid <= 0 ? 1 : 0) - p.dip) * Math.min(1, dt * 12);
+        for (const f of this.gunFlashes) {
+            f.visible = p.flashT > 0;
+            if (f.visible) { f.rotation.y = rand(0, TAU); f.scale.set(rand(0.2, 0.34), rand(0.35, 0.6), rand(0.2, 0.34)); }
+        }
 
         const fx = Math.sin(p.rot), fz = Math.cos(p.rot);
         if (this.fpsView) {
@@ -1505,13 +1766,13 @@ class Game {
             const s = this.shake * this.shake * 0.12;
             const bob = p.moving ? Math.sin(p.walk) : 0;
             this.camera.position.set(p.x + rand(-s, s), 1.72 + Math.abs(bob) * 0.05 + rand(-s, s), p.z + rand(-s, s));
-            this.camera.rotation.set(this.pitch + p.recoil * 0.035, p.rot + Math.PI, p.stun > 0 ? Math.sin(p.stun * 14) * 0.12 : 0, 'YXZ');
+            this.camera.rotation.set(clamp(this.pitch + this.kick, -1.3, 1.3), p.rot + Math.PI, p.stun > 0 ? Math.sin(p.stun * 14) * 0.12 : 0, 'YXZ');
             this.camera.updateMatrixWorld();
-            const reloading = p.reloading > 0 && p.rapid <= 0;
-            const dip = reloading ? Math.min(1, Math.min(p.reloading, 1.25 - p.reloading) * 5) : 0;
+            // The gun dips while reloading and bumps as each round goes in.
+            const dip = p.dip * (1 - (p.reloading && WEAPONS[p.gun].shellTime ? Math.max(0, 0.25 - p.reloadT * 1.5) : 0));
             const vm = this.viewModel;
-            vm.position.set(0.19 + bob * 0.008, -0.19 - Math.abs(bob) * 0.01 - dip * 0.14, -0.12 + p.recoil * 0.1);
-            vm.rotation.set(p.recoil * 0.22 - dip * 0.5, 0.03, dip * 0.3);
+            vm.position.set(0.19 + bob * 0.008 - this.sway * 0.25, -0.19 - Math.abs(bob) * 0.01 - dip * 0.14, -0.12 + p.recoil * 0.1);
+            vm.rotation.set(p.recoil * 0.2 - dip * 0.5, 0.03 + this.sway, dip * 0.3 + this.sway * 0.6);
             return;
         }
         const playing = this.state === 'playing' || this.state === 'paused';
@@ -1530,8 +1791,10 @@ class Game {
         const hit = this.raycaster.ray.intersectPlane(this.groundPlane, new THREE.Vector3());
         if (hit) this.aim.copy(hit);
         this.reticle.position.set(this.aim.x, 0.05, this.aim.z);
-        const pulse = 1 + this.player.recoil * 0.5;
+        // The ring grows with recoil and spread, and flashes on a hit.
+        const pulse = 1 + this.player.recoil * 0.4 + this.player.bloom * 9 + (this.hitT > 0 ? 0.35 : 0);
         this.reticle.scale.set(pulse, pulse, pulse);
+        this.reticle.material.color.setHex(this.hitT > 0 ? (this.hitKill ? 0xff4a3a : 0xffffff) : 0xffe9a8);
     }
 
     loop(now) {
