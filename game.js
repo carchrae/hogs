@@ -28,6 +28,9 @@ const WEAPONS = [
     { name: 'Hog Chopper', mag: 40, pellets: 1, fan: 0, jitter: 0.018, bloom: 0.01, dmg: 2.1, cd: 0.07, magTime: 1.4,
       range: 18, speed: 60, pierce: 0, kick: 0.3, knock: 0.9, snd: [0.4, 0.1, 4500, 1200, 220],
       look: { accent: 0x4fb0c6, barrels: 1, len: 0.7, r: 0.035, wood: 0x6b4226, drum: true } },
+    { name: 'Flamethrower', mag: 100, pellets: 1, fan: 0, jitter: 0.11, bloom: 0, dmg: 0.55, cd: 0.045, magTime: 1.8,
+      range: 7.5, speed: 15, pierce: 99, kick: 0.05, knock: 0, flame: true, snd: [0, 0, 1, 1, 1],
+      look: { accent: 0xff6a2a, barrels: 1, len: 0.95, r: 0.045, wood: 0x2b2d33, tank: true } },
     { name: 'Boar Buster', mag: 5, pellets: 1, fan: 0, jitter: 0.004, bloom: 0.03, dmg: 18, cd: 0.5, shellTime: 0.34,
       range: 30, speed: 90, pierce: 99, kick: 1.8, knock: 7, snd: [0.9, 0.45, 2400, 120, 90],
       look: { accent: 0xb388eb, barrels: 1, len: 1.3, r: 0.06, wood: 0x4a2f1c } },
@@ -192,6 +195,11 @@ function buildGun(look, fat = 1) {
     part(GEO.box, wood, g, 0, -0.05, -0.22, 0.07 * fat, 0.12, 0.36);
     part(GEO.box, wood, g, 0, -0.05, 0.36, 0.08 * fat, 0.05, 0.26);
     if (look.drum) part(GEO.cyl, accent, g, 0, -0.13, 0.12, 0.17 * fat, 0.07 * fat, 0.17 * fat).rotation.z = Math.PI / 2;
+    if (look.tank) {
+        // Fuel tank slung under the barrel, and a pilot light at the nozzle
+        part(GEO.cyl, accent, g, 0, -0.17, 0.3, 0.19 * fat, 0.55, 0.19 * fat).rotation.x = Math.PI / 2;
+        part(GEO.sphere, glow(0x6ad7ff), g, 0, -0.06 * fat, L + 0.02, 0.06 * fat);
+    }
     const flash = part(GEO.cone, glow(0xffe07a, { transparent: true, opacity: 0.9 }), g, 0, 0, L + 0.25, 0.26, 0.46, 0.26);
     flash.rotation.x = Math.PI / 2;
     flash.castShadow = false;
@@ -202,6 +210,7 @@ function buildGun(look, fat = 1) {
 
 const KID_SHIRTS = [0xf2c14e, 0x4fb0c6, 0xe26d5c, 0x8ac926, 0xb388eb];
 const KID_HAIR = [0x3b2618, 0xd9a441, 0x1c1a19, 0x8c4a2f, 0x5a3a22];
+const isGirl = i => i % 2 === 0;   // kids 0, 2, 4 are girls; 1 and 3 are boys
 function buildKid(i) {
     const g = new THREE.Group();
     const inner = new THREE.Group();
@@ -214,6 +223,20 @@ function buildKid(i) {
     const armR = part(GEO.limb, shirt, inner, 0.32, 1.12, 0, 0.13, 0.46, 0.13);
     part(GEO.sphere, skin, inner, 0, 1.42, 0, 0.5);
     part(GEO.sphere, hair, inner, 0, 1.52, -0.04, 0.55, 0.42, 0.55);
+    if (isGirl(i)) {
+        // Skirt, plus long hair or pigtails
+        part(GEO.cone, shirt, inner, 0, 0.6, 0, 0.74, 0.42, 0.52);
+        if (i % 4 === 0) {
+            part(GEO.box, hair, inner, 0, 1.24, -0.2, 0.46, 0.5, 0.14);
+        } else {
+            part(GEO.sphere, hair, inner, -0.33, 1.4, -0.05, 0.22, 0.3, 0.22);
+            part(GEO.sphere, hair, inner, 0.33, 1.4, -0.05, 0.22, 0.3, 0.22);
+        }
+    } else {
+        // Baseball cap
+        part(GEO.sphere, shirt, inner, 0, 1.6, 0, 0.5, 0.28, 0.5);
+        part(GEO.box, shirt, inner, 0, 1.56, 0.3, 0.34, 0.04, 0.3);
+    }
     const alert = part(GEO.cone, glow(0xff3322), g, 0, 3.6, 0, 0.5, 0.8, 0.5);
     alert.rotation.x = Math.PI;
     alert.castShadow = false;
@@ -221,6 +244,31 @@ function buildKid(i) {
     g.scale.setScalar(0.8);
     g.userData = { inner, legL, legR, armL, armR, alert };
     return g;
+}
+
+// Frying pan with three strips of bacon. The handle points to -Z, toward whoever holds it.
+function buildPan() {
+    const pan = new THREE.Group();
+    const iron = mat(0x1d1f24, { roughness: 0.6, metalness: 0.5 });
+    part(GEO.cyl, iron, pan, 0, 0, 0, 1.3, 0.07, 1.3);
+    part(GEO.cyl, mat(0x2b2e35, { roughness: 0.6, metalness: 0.5 }), pan, 0, 0.03, 0, 1.15, 0.04, 1.15);
+    part(GEO.box, iron, pan, 0, 0.03, -1.0, 0.12, 0.06, 0.9);
+    pan.userData.bacon = [];
+    for (let i = 0; i < 3; i++) {
+        const strip = buildBacon();
+        strip.position.set(-0.3 + i * 0.3, 0.09, rand(-0.05, 0.05));
+        strip.rotation.y = Math.PI / 2 + rand(-0.25, 0.25);
+        pan.add(strip);
+        pan.userData.bacon.push(strip);
+    }
+    return pan;
+}
+function buildBacon() {
+    const strip = new THREE.Group();
+    part(GEO.box, mat(0xb5412f), strip, 0, 0, 0, 0.8, 0.04, 0.2);
+    part(GEO.box, mat(0xf2cfae), strip, 0, 0.012, 0.04, 0.8, 0.03, 0.05);
+    part(GEO.box, mat(0xf2cfae), strip, 0, 0.012, -0.06, 0.8, 0.03, 0.03);
+    return strip;
 }
 
 function buildTree() {
@@ -378,40 +426,64 @@ class Sound {
     rescue() { this.tone(0.2, 0.12, 660, 660, 'triangle'); this.tone(0.2, 0.2, 990, 990, 'triangle', 0.1); }
     lost() { this.tone(0.35, 0.5, 330, 110, 'sawtooth'); }
     oof() { this.tone(0.4, 0.2, 180, 70, 'square'); }
-    // Voices for the kids: up to five different English voices from the browser, skipping novelty ones.
-    kidVoices() {
-        const synth = window.speechSynthesis;
-        const all = synth.getVoices();
-        if (this.voices && this.voiceCount === all.length) return this.voices;
-        const novelty = /albert|bad news|bahh|bells|boing|bubbles|cellos|good news|jester|organ|superstar|trinoids|whisper|wobble|zarvox|eloquence/i;
-        const en = all.filter(v => /^en/i.test(v.lang) && !novelty.test(v.name));
-        const step = Math.max(1, Math.floor(en.length / 5));
-        this.voices = en.length ? [0, 1, 2, 3, 4].map(i => en[(i * step) % en.length]) : [];
-        this.voiceCount = all.length;
-        return this.voices;
+    // Bacon sizzle: looping hissing noise that crackles. Call every frame with whether it should be on.
+    sizzle(on) {
+        if (!this.ac) return;
+        on = on && !this.muted;
+        const t = this.ac.currentTime;
+        if (on && !this.siz) {
+            const src = this.ac.createBufferSource();
+            src.buffer = this.noise;
+            src.loop = true;
+            const filter = this.ac.createBiquadFilter();
+            filter.type = 'highpass';
+            filter.frequency.value = 3200;
+            const gain = this.ac.createGain();
+            gain.gain.value = 0;
+            src.connect(filter); filter.connect(gain); gain.connect(this.master);
+            src.start();
+            this.siz = { src, gain };
+        } else if (!on && this.siz) {
+            const { src, gain } = this.siz;
+            gain.gain.setTargetAtTime(0, t, 0.08);
+            src.stop(t + 0.5);
+            this.siz = null;
+        }
+        if (this.siz) this.siz.gain.gain.setTargetAtTime(0.03 + Math.random() * Math.random() * 0.12, t, 0.02);
     }
-    // A carried kid shouting: a spoken line from the browser's speech voices, over a short synthesized yelp.
-    shout(kidIndex) {
-        if (this.muted) return;
-        const i = kidIndex % 5;
-        const base = 700 + i * 80;
-        this.tone(0.1, 0.16, base, base * 1.5, 'triangle');
-        this.tone(0.1, 0.3, base * 1.5, base * 0.8, 'triangle', 0.15);
-        const synth = window.speechSynthesis;
-        if (!synth || !window.SpeechSynthesisUtterance) return;
-        if (synth.speaking || synth.pending) return;   // one line at a time, never queued up
-        const plain = ['Help!', 'Help!', 'Help!', 'No!', 'Argh!'];   // Help! is listed three times so it comes up most
-        const funny = ["But I'm a vegetarian!", "I'm not even tasty!", 'Take my brother instead!',
-            'I have homework to do!', 'Bad piggy! Bad piggy!', 'Mommy, help!', 'I only had one hot dog!'];
-        const u = new SpeechSynthesisUtterance(pick(Math.random() < 0.35 ? funny : plain));
-        const voice = this.kidVoices()[i];
-        if (voice) u.voice = voice;
-        u.pitch = [1.35, 1.5, 1.65, 1.8, 1.95][i] + rand(-0.08, 0.05);
-        u.rate = rand(0.92, 1.08);
-        u.volume = 0.5;
-        synth.speak(u);
+    // Flamethrower roar: looping low noise. Call every frame with whether it should be on.
+    flame(on) {
+        if (!this.ac) return;
+        on = on && !this.muted;
+        const t = this.ac.currentTime;
+        if (on && !this.roar) {
+            const src = this.ac.createBufferSource();
+            src.buffer = this.noise;
+            src.loop = true;
+            const filter = this.ac.createBiquadFilter();
+            filter.type = 'lowpass';
+            filter.frequency.value = 900;
+            const gain = this.ac.createGain();
+            gain.gain.value = 0;
+            src.connect(filter); filter.connect(gain); gain.connect(this.master);
+            src.start();
+            this.roar = { src, gain, filter };
+        } else if (!on && this.roar) {
+            this.roar.gain.gain.setTargetAtTime(0, t, 0.06);
+            this.roar.src.stop(t + 0.4);
+            this.roar = null;
+        }
+        if (this.roar) {
+            this.roar.gain.gain.setTargetAtTime(0.32 + Math.random() * 0.12, t, 0.04);
+            this.roar.filter.frequency.setTargetAtTime(700 + Math.random() * 500, t, 0.05);
+        }
     }
-    hush() { if (window.speechSynthesis) window.speechSynthesis.cancel(); }
+    // A grabbed kid's yelp: two quick rising-then-falling notes, pitched per kid.
+    yelp(kidIndex, vol = 0.16) {
+        const base = 700 + (kidIndex % 5) * 80;
+        this.tone(vol, 0.16, base, base * 1.5, 'triangle');
+        this.tone(vol, 0.3, base * 1.5, base * 0.8, 'triangle', 0.15);
+    }
 }
 
 // ---------------------------------------------------------------- game
@@ -444,6 +516,20 @@ class Game {
         this.buildHud();
         this.player = { mesh: buildFarmer() };
         this.scene.add(this.player.mesh);
+        // The farmer holds a pan of bacon between waves, in both views.
+        this.heldPan = buildPan();
+        this.heldPan.position.set(0.1, 1.2, 1.05);
+        this.heldPan.scale.setScalar(0.8);
+        this.player.mesh.userData.upper.add(this.heldPan);
+        this.vmPan = buildPan();
+        this.vmPan.position.set(-0.14, -0.02, -0.62);
+        this.vmPan.rotation.set(0.25, Math.PI, 0);
+        this.vmPan.scale.setScalar(0.3);
+        this.vmPan.traverse(o => { o.castShadow = false; });
+        this.viewModel.add(this.vmPan);
+        this.heldPan.visible = this.vmPan.visible = false;
+        this.panK = 0;
+        this.tossed = [];
         this.reset();
         this.bindInput();
 
@@ -656,6 +742,7 @@ class Game {
 
         this.pelletGeo = new THREE.BoxGeometry(0.05, 0.05, 0.9);
         this.tracerMats = TRACER_COLORS.map(c => glow(c));
+        this.flameMats = [0xfff0a0, 0xffa030, 0xe2401a, 0x7a2a1a].map(c => glow(c, { transparent: true, opacity: 0.85 }));
         this.particleMats = {
             blood: mat(0x8f1d1d), dust: mat(0x8d7c5c), spark: glow(0xffd27a), brass: mat(0xd9b24a, { roughness: 0.4, metalness: 0.7 }), ember: glow(0xff8a3c), smoke: mat(0x555555)
         };
@@ -700,7 +787,7 @@ class Game {
         this.kidIcons = []; this.shellIcons = [];
         for (let i = 0; i < 5; i++) {
             const s = document.createElement('span');
-            s.textContent = '🧒';
+            s.textContent = isGirl(i) ? '👧' : '👦';
             kids.appendChild(s);
             this.kidIcons.push(s);
         }
@@ -719,8 +806,13 @@ class Game {
             this.keys[e.code] = true;
             if (e.code === 'Space') this.fireBuffer = 0.25;
             if (e.code === 'KeyR') this.reload();
+            if (this.state === 'playing') {
+                if (/^Digit[1-9]$/.test(e.code)) this.equip(+e.code.slice(5) - 1);
+                if (e.code === 'KeyQ') this.cycleGun(-1);
+                if (e.code === 'KeyE') this.cycleGun(1);
+            }
             if (e.code === 'KeyP' || e.code === 'Escape') this.togglePause();
-            if (e.code === 'KeyM') { this.sound.muted = !this.sound.muted; this.sound.hush(); }
+            if (e.code === 'KeyM') this.sound.muted = !this.sound.muted;
             if (e.code === 'Enter' && (this.state === 'menu' || this.state === 'over')) this.start(this.mode);
         });
         window.addEventListener('keyup', e => { this.keys[e.code] = false; });
@@ -746,23 +838,31 @@ class Game {
         });
         window.addEventListener('mouseup', () => { this.firing = false; });
         el.addEventListener('contextmenu', e => e.preventDefault());
+        let lastWheel = 0;
+        window.addEventListener('wheel', e => {
+            if (performance.now() - lastWheel < 140 || !e.deltaY) return;
+            lastWheel = performance.now();
+            this.cycleGun(e.deltaY > 0 ? 1 : -1);
+        }, { passive: true });
     }
 
     // ------------------------------------------------------------ flow
     reset() {
         for (const h of this.hogs) this.scene.remove(h.mesh);
         for (const c of this.corpses) this.scene.remove(c.mesh);
-        for (const k of this.kids) this.scene.remove(k.mesh);
+        for (const k of this.kids) { this.scene.remove(k.mesh); if (k.bubble) k.bubble.remove(); }
         for (const p of this.pellets) this.scene.remove(p.mesh);
         for (const p of this.pickups) this.scene.remove(p.mesh);
         for (const p of this.particles) this.scene.remove(p.mesh);
+        for (const q of this.tossed) this.scene.remove(q.mesh);
+        this.tossed = [];
         this.hogs = []; this.corpses = []; this.kids = []; this.pellets = []; this.pickups = []; this.particles = []; this.queue = [];
 
         for (let i = 0; i < 5; i++) {
             const a = i / 5 * TAU + 0.6;
             const kid = {
                 i, mesh: buildKid(i), hx: Math.cos(a) * 2.4, hz: Math.sin(a) * 2.4,
-                state: 'idle', gone: false, hp: KID_HP, hurt: 0, rot: 0, safe: 0, phase: rand(0, TAU), moving: 0, scared: 0, helpT: 0
+                state: 'idle', gone: false, hp: KID_HP, hurt: 0, rot: 0, safe: 0, phase: rand(0, TAU), moving: 0, scared: 0, helpT: 0, arghT: rand(0.2, 1.2), bubble: null, bubbleT: 0
             };
             kid.x = kid.hx; kid.z = kid.hz;
             kid.rot = Math.atan2(-kid.x, -kid.z);
@@ -772,11 +872,13 @@ class Game {
         Object.assign(this.player, {
             x: 0, z: 3.6, rot: Math.PI, kx: 0, kz: 0, stun: 0, cooldown: 0, shells: 0,
             reloading: false, reloadT: 0, rapid: 0, walk: 0, recoil: 0, moving: false,
-            gun: 0, level: 1, gunKills: 0, bloom: 0, flashT: 0, dip: 0
+            gun: -1, level: 1, gunKills: 0, bloom: 0, flashT: 0, dip: 0, flameT: 0
         });
+        this.arsenal = WEAPONS.map(w => ({ unlocked: false, level: 1, kills: 0, shells: w.mag }));
         this.setGun(0, 1);
         this.score = 0; this.combo = 0; this.comboT = 0;
         this.wave = 0; this.intermission = 1.6; this.spawnT = 0; this.gruntT = 3;
+        this.cooking = false; this.baconT = 0;
         this.syncMeshes(0);
         this.updateHud();
     }
@@ -834,7 +936,7 @@ class Game {
         else if (this.state === 'paused') this.state = 'playing';
         else return;
         this.firing = false;
-        this.sound.hush();
+        if (this.state === 'paused') { this.sound.sizzle(false); this.sound.flame(false); }
         this.$('pauseScreen').classList.toggle('hidden', this.state !== 'paused');
         if (this.fpsView) {
             if (this.state === 'playing') this.lockPointer();
@@ -847,7 +949,6 @@ class Game {
         this.firing = false;
         this.reticle.visible = false;
         if (document.pointerLockElement) document.exitPointerLock();
-        this.sound.hush();
         let best = 0;
         try { best = +localStorage.getItem(this.bestKey()) || 0; } catch (e) { /* storage unavailable */ }
         const isBest = this.score > best;
@@ -877,8 +978,11 @@ class Game {
         this.queue = q;
         this.spawnT = 0.8;
         // A better gun every wave; past the end of the list the last gun starts at a higher level.
+        // The new gun is equipped automatically; earlier ones stay available to switch back to.
         const last = WEAPONS.length - 1;
-        this.setGun(Math.min(n - 1, last), clamp(n - last, 1, MAX_GUN_LEVEL));
+        this.stashGun();
+        if (n - 1 <= last) this.setGun(n - 1, 1);
+        else this.setGun(last, Math.max(this.arsenal[last].level, clamp(n - last, 1, MAX_GUN_LEVEL)));
         const gun = WEAPONS[this.player.gun].name;
         this.banner('Wave ' + n, n === 1 ? 'Here they come' : n - 1 <= last ? 'New gun: ' + gun : gun + ' level ' + this.player.level);
     }
@@ -990,14 +1094,54 @@ class Game {
         };
     }
 
+    // Unlock a gun at the given level with a full magazine, and equip it.
     setGun(index, level) {
-        const p = this.player, w = WEAPONS[index];
+        const a = this.arsenal[index];
+        a.unlocked = true;
+        a.level = level;
+        a.kills = level > 1 ? LEVEL_KILLS[level - 2] : 0;
+        a.shells = WEAPONS[index].mag;
+        this.equip(index, false);
+    }
+
+    // Remember the equipped gun's level, kills and ammo so it can be picked up again later.
+    stashGun() {
+        const p = this.player, a = this.arsenal[p.gun];
+        if (a) { a.level = p.level; a.kills = p.gunKills; a.shells = p.shells; }
+    }
+
+    // Step to the next or previous unlocked gun.
+    cycleGun(dir) {
+        const owned = this.arsenal.map((a, i) => a.unlocked ? i : -1).filter(i => i >= 0);
+        if (owned.length < 2 || this.state !== 'playing') return;
+        const at = owned.indexOf(this.player.gun);
+        this.equip(owned[(at + dir + owned.length) % owned.length]);
+    }
+
+    // Switch to an unlocked gun. Each gun keeps its own level and whatever was left in its magazine.
+    equip(index, stash = true) {
+        const p = this.player, a = this.arsenal[index], w = WEAPONS[index];
+        if (!a || !a.unlocked || (stash && index === p.gun)) return;
+        if (stash) {
+            this.stashGun();
+            this.sound.click();
+        }
         p.gun = index;
-        p.level = level;
-        p.gunKills = level > 1 ? LEVEL_KILLS[level - 2] : 0;
-        p.shells = w.mag;
+        p.level = a.level;
+        p.gunKills = a.kills;
+        p.shells = a.shells;
         p.reloading = false;
         p.bloom = 0;
+        p.cooldown = Math.max(p.cooldown, 0.25);
+        const slots = this.$('gunSlots');
+        slots.innerHTML = '';
+        this.arsenal.forEach((g, i) => {
+            if (!g.unlocked) return;
+            const el = document.createElement('span');
+            el.textContent = i + 1;
+            if (i === index) el.className = 'on';
+            slots.appendChild(el);
+        });
         // Swap the models
         const holders = [p.mesh.userData.gun, this.vmGun];
         this.gunFlashes = [];
@@ -1053,7 +1197,7 @@ class Game {
         // Recoil shoves the farmer back a little.
         p.kx -= fx * w.kick * 0.8; p.kz -= fz * w.kick * 0.8;
         const mx = p.x + fx * 1.15, mz = p.z + fz * 1.15;
-        this.flash.color.setHex(0xffd27a);
+        this.flash.color.setHex(w.flame ? 0xff7a2a : 0xffd27a);
         this.flash.position.set(mx, 1.2, mz);
         this.flash.intensity = 3 + w.kick * 4;
         this.flash.distance = 14;
@@ -1062,13 +1206,16 @@ class Game {
             this.burst(mx, 1.1, mz, 2, 'smoke', 0.6, 0.6, 0.16);
         }
         // Eject a casing to the right
-        this.burst(p.x - fz * 0.35 + fx * 0.5, 1.2, p.z + fx * 0.35 + fz * 0.5, 1, 'brass', 2.2, 0.9, 0.07, -fz * 0.8, fx * 0.8);
+        if (!w.flame) this.burst(p.x - fz * 0.35 + fx * 0.5, 1.2, p.z + fx * 0.35 + fz * 0.5, 1, 'brass', 2.2, 0.9, 0.07, -fz * 0.8, fx * 0.8);
 
         const y = this.fpsView ? 1.3 : 1.0;
         for (let i = 0; i < s.pellets; i++) {
             const a = p.rot + (i - (s.pellets - 1) / 2) * w.fan + rand(-1, 1) * (w.jitter + p.bloom);
             let mesh;
-            if (w.blast) {
+            if (w.flame) {
+                mesh = new THREE.Mesh(GEO.ico, this.flameMats[0]);
+                mesh.scale.setScalar(0.25);
+            } else if (w.blast) {
                 mesh = new THREE.Mesh(GEO.sphere, mat(0x3d4a2c));
                 mesh.scale.setScalar(0.28);
             } else {
@@ -1081,11 +1228,13 @@ class Game {
             this.pellets.push({
                 x: p.x + fx * 0.3, z: p.z + fz * 0.3, y, dx: Math.sin(a), dz: Math.cos(a),
                 left: w.range, speed: w.speed * rand(0.93, 1.07), dmg: s.dmg, pierce: w.pierce, knock: w.knock,
-                blast: w.blast ? { r: w.blast.r, dmg: s.blastDmg } : null, hit: [], mesh
+                blast: w.blast ? { r: w.blast.r, dmg: s.blastDmg } : null, hit: [], mesh,
+                flame: !!w.flame, range: w.range, burnDps: 2.2 * (1 + 0.18 * (p.level - 1))
             });
         }
         p.bloom = Math.min(0.09, p.bloom + w.bloom);
-        this.sound.shot(w.snd);
+        if (w.flame) p.flameT = 0.15;   // keeps the roar going while the trigger is held
+        else this.sound.shot(w.snd);
         if (w.pump && !rapid && p.shells > 0) setTimeout(() => this.sound.pump(), 160);
     }
 
@@ -1121,6 +1270,7 @@ class Game {
         p.cooldown = Math.max(0, p.cooldown - dt);
         p.recoil = Math.max(0, p.recoil - dt * 6);
         p.flashT = Math.max(0, p.flashT - dt);
+        p.flameT = Math.max(0, p.flameT - dt);
         p.bloom *= Math.exp(-4 * dt);
         this.fireBuffer = Math.max(0, this.fireBuffer - dt);
         this.kick *= Math.exp(-10 * dt);
@@ -1148,6 +1298,7 @@ class Game {
             }
         }
         const wantFire = this.firing || k.Space || this.fireBuffer > 0;
+        if (wantFire && this.cooking) { this.stopCooking(); this.fireBuffer = 0; }   // shooting means dropping the pan first
         if (wantFire && p.cooldown <= 0 && p.stun <= 0) {
             if (p.rapid > 0 || !p.reloading) this.shoot();
             else if (w.shellTime && p.shells > 0 && this.fireBuffer > 0) this.shoot();   // a fresh click interrupts the reload
@@ -1187,7 +1338,7 @@ class Game {
                 let bestT = 2, hitHog = null, hitWall = false, hitKid = null;
                 for (const h of this.hogs) {
                     if (b.hit.includes(h)) continue;
-                    const t = segHit(b.x, b.z, x1, z1, h.x, h.z, h.r + 0.12);
+                    const t = segHit(b.x, b.z, x1, z1, h.x, h.z, h.r + (b.flame ? 0.4 : 0.12));
                     if (t >= 0 && t < bestT) { bestT = t; hitHog = h; }
                 }
                 for (const o of this.obstacles) {
@@ -1207,13 +1358,16 @@ class Game {
                     this.explode(hx, hz, b.blast.r, b.blast.dmg, false);
                     done = true;
                 } else if (hitKid) {
-                    this.damageKid(hitKid, hx, hz);
-                    done = true;
+                    if (b.flame) { this.burnKid(hitKid, hx, hz); b.hit.push(hitKid); }
+                    else { this.damageKid(hitKid, hx, hz); done = true; }
                 } else if (hitWall) {
-                    this.burst(hx, 0.9, hz, 2, 'spark', 2.5, 0.2, 0.07);
+                    if (!b.flame) this.burst(hx, 0.9, hz, 2, 'spark', 2.5, 0.2, 0.07);
                     done = true;
                 } else {
-                    if (this.hard && hitHog.carrying && Math.random() < 0.12) this.damageKid(hitHog.carrying, hx, hz);
+                    if (this.hard && hitHog.carrying && Math.random() < 0.12) {
+                        if (b.flame) this.burnKid(hitHog.carrying, hx, hz);
+                        else this.damageKid(hitHog.carrying, hx, hz);
+                    } else if (b.flame) this.burnHog(hitHog, b.dmg, b.dx, b.dz, b.burnDps);
                     else this.damageHog(hitHog, b.dmg, b.dx, b.dz, b.knock);
                     if (b.pierce > 0) { b.pierce--; b.dmg *= 0.8; b.hit.push(hitHog); }
                     else done = true;
@@ -1222,9 +1376,17 @@ class Game {
             if (!done) {
                 b.x = x1; b.z = z1; b.left -= step;
                 b.mesh.position.set(b.x, b.y, b.z);
+                if (b.flame) {
+                    // Flame puffs swell and cool from yellow to dark red as they travel.
+                    const f = 1 - b.left / b.range;
+                    b.mesh.scale.setScalar(0.25 + f * 1.3);
+                    b.mesh.material = this.flameMats[Math.min(3, Math.floor(f * 4))];
+                    b.mesh.rotation.x += dt * 9;
+                    b.mesh.position.y = b.y + f * 0.5;
+                }
                 if (b.left <= 0) {
                     if (b.blast) this.explode(b.x, b.z, b.blast.r, b.blast.dmg, false);
-                    else if (Math.random() < 0.35) this.burst(b.x, 0.1, b.z, 1, 'dust', 1.2, 0.35, 0.1);
+                    else if (!b.flame && Math.random() < 0.35) this.burst(b.x, 0.1, b.z, 1, 'dust', 1.2, 0.35, 0.1);
                     done = true;
                 }
             }
@@ -1253,6 +1415,33 @@ class Game {
         } else {
             this.sound.hit();
         }
+    }
+
+    // Flamethrower hit: a little damage now and the hog keeps burning for a few seconds.
+    burnHog(h, dmg, dx, dz, burnDps) {
+        if (h.hp <= 0) return;
+        h.hp -= dmg;
+        h.burn = 3;
+        h.burnDps = burnDps;
+        if (!h.fire) {
+            h.fire = part(GEO.cone, this.flameMats[1], h.mesh.userData.body, 0, 1.25, -0.05, 0.6, 0.9, 0.9);
+            h.fire.castShadow = false;
+        }
+        h.fire.visible = true;
+        this.hitT = 0.1;
+        this.hitKill = h.hp <= 0;
+        if (h.hp <= 0) {
+            this.hitT = 0.22;
+            this.sound.kill();
+            this.killHog(h, dx, dz, 1);
+        }
+    }
+
+    // Hard mode: flames singe a kid at most once every 0.7 seconds, so a brush with the stream isn't instantly fatal.
+    burnKid(kid, x, z) {
+        if (this.time - (kid.lastBurn || -9) < 0.7) return;
+        kid.lastBurn = this.time;
+        this.damageKid(kid, x, z);
     }
 
     killHog(h, dx, dz, knock = 1.8) {
@@ -1296,6 +1485,46 @@ class Game {
         }
     }
 
+    // The hogs are back (or the player wants to shoot): fling the pan in the air and grab the gun.
+    stopCooking() {
+        if (!this.cooking) return;
+        this.cooking = false;
+        const p = this.player, fx = Math.sin(p.rot), fz = Math.cos(p.rot);
+        const x = p.x + fx * 1.0, z = p.z + fz * 1.0;
+        const pan = buildPan();
+        pan.userData.bacon.forEach(b => pan.remove(b));
+        pan.position.set(x, 1.25, z);
+        pan.rotation.y = p.rot;
+        this.scene.add(pan);
+        this.tossed.push({ mesh: pan, vx: fx * 1.5 + rand(-0.6, 0.6), vy: 11, vz: fz * 1.5 + rand(-0.6, 0.6), sx: rand(7, 11), sz: rand(-4, 4), pan: true });
+        for (let i = 0; i < 3; i++) {
+            const strip = buildBacon();
+            strip.position.set(x, 1.35, z);
+            this.scene.add(strip);
+            this.tossed.push({ mesh: strip, vx: fx * 1.5 + rand(-2.2, 2.2), vy: rand(8, 12), vz: fz * 1.5 + rand(-2.2, 2.2), sx: rand(-9, 9), sz: rand(-9, 9) });
+        }
+        this.sound.tone(0.2, 0.12, 300, 700, 'triangle');
+        p.cooldown = Math.max(p.cooldown, 0.3);   // a moment to get the gun back up
+    }
+
+    updateTossed(dt) {
+        for (let i = this.tossed.length - 1; i >= 0; i--) {
+            const q = this.tossed[i], m = q.mesh;
+            q.vy -= 20 * dt;
+            m.position.x += q.vx * dt; m.position.y += q.vy * dt; m.position.z += q.vz * dt;
+            m.rotation.x += q.sx * dt; m.rotation.z += q.sz * dt;
+            if (m.position.y < 0.08 && q.vy < 0) {
+                if (q.pan) {
+                    this.burst(m.position.x, 0.15, m.position.z, 5, 'dust', 2.5, 0.5, 0.14);
+                    this.sound.tone(0.25, 0.35, 900, 860, 'square');
+                    this.sound.tone(0.15, 0.5, 1350, 1300, 'triangle');
+                }
+                this.scene.remove(m);
+                this.tossed.splice(i, 1);
+            }
+        }
+    }
+
     multiplier() { return Math.min(1 + Math.floor(this.combo / 3), 8); }
 
     pickTarget(h) {
@@ -1318,6 +1547,19 @@ class Game {
             h.hitCd -= dt;
             h.stagger = Math.max(0, h.stagger - dt);
             h.punch = Math.max(0, h.punch - dt * 7);
+            if (h.burn > 0) {
+                h.burn -= dt;
+                h.hp -= h.burnDps * dt;
+                h.fire.scale.y = 0.7 + Math.random() * 0.5;
+                h.fire.position.y = 0.95 + h.fire.scale.y / 2;
+                if (Math.random() < dt * 8) this.burst(h.x, 1.0 * h.cfg.scale, h.z, 1, 'ember', 1, 0.7, 0.07);
+                if (h.burn <= 0) h.fire.visible = false;
+                if (h.hp <= 0) {
+                    this.sound.kill();
+                    this.killHog(h, Math.sin(h.rot), Math.cos(h.rot), 0.5);
+                    continue;
+                }
+            }
 
             let tx, tz;
             if (h.carrying) {
@@ -1367,7 +1609,9 @@ class Game {
                     if (k.gone || k.state === 'carried' || k.safe > 0) continue;
                     if (Math.hypot(k.x - h.x, k.z - h.z) < h.r + 0.35) {
                         k.state = 'carried';
-                        k.helpT = 0;
+                        k.helpT = 0.35;
+                        this.sound.yelp(k.i, 0.2);
+                        this.say(k, pick(['Eek!', 'Aah!', 'Hey!', 'No!']), 0.9);
                         h.carrying = k;
                         this.sound.grunt(0.6);
                         break;
@@ -1408,6 +1652,46 @@ class Game {
         this.loseKid(kid, 'You shot a kid!');
     }
 
+    jokesFor(kid) {
+        return ["But I'm a vegetarian!", "I'm not even tasty!", isGirl(kid.i) ? 'Take my brother instead!' : 'Take my sister instead!',
+            'I have homework to do!', 'Bad piggy! Bad piggy!', 'Mommy, help!', 'I only had one hot dog!'];
+    }
+
+    // Show a speech bubble over a kid for a moment.
+    say(kid, text, seconds) {
+        if (!kid.bubble) {
+            kid.bubble = document.createElement('div');
+            kid.bubble.className = 'bubble';
+            document.body.appendChild(kid.bubble);
+        }
+        kid.bubble.textContent = text;
+        kid.bubble.classList.remove('pop');
+        void kid.bubble.offsetWidth;   // restart the pop animation
+        kid.bubble.classList.add('pop');
+        kid.bubbleT = seconds;
+    }
+
+    // Keep each bubble over its kid's head on screen.
+    updateBubbles(dt) {
+        const v = new THREE.Vector3();
+        for (const k of this.kids) {
+            if (!k.bubble) continue;
+            if (this.state !== 'paused') k.bubbleT -= dt;
+            let show = k.bubbleT > 0 && !k.gone && (this.state === 'playing' || this.state === 'paused');
+            if (show) {
+                const m = k.mesh.position;
+                v.set(m.x, m.y + (k.state === 'carried' ? 1.3 : 1.75), m.z);
+                if (this.fpsView && v.clone().applyMatrix4(this.camera.matrixWorldInverse).z > 0) show = false;   // behind us
+                else {
+                    v.project(this.camera);
+                    k.bubble.style.left = ((v.x + 1) / 2 * window.innerWidth) + 'px';
+                    k.bubble.style.top = ((1 - v.y) / 2 * window.innerHeight) + 'px';
+                }
+            }
+            k.bubble.style.display = show ? 'block' : 'none';
+        }
+    }
+
     loseKid(kid, message) {
         kid.gone = true;
         kid.state = 'gone';
@@ -1430,10 +1714,10 @@ class Game {
             if (k.state === 'carried') {
                 k.helpT -= dt;
                 if (k.helpT <= 0) {
-                    k.helpT = 1.8;
-                    const h = this.hogs.find(o => o.carrying === k);
-                    if (h) this.floatText('HELP!', h.x, 2.6, h.z, 'bad');
-                    this.sound.shout(k.i);
+                    const joke = Math.random() < 0.35;
+                    k.helpT = joke ? 3.0 : 2.0;
+                    this.say(k, pick(joke ? this.jokesFor(k) : ['Help!', 'Help!', 'Help!', 'No!']), joke ? 2.5 : 1.4);
+                    this.sound.yelp(k.i);
                 }
                 continue;
             }
@@ -1454,6 +1738,14 @@ class Game {
                 speed = Math.hypot(mx, mz) > 0.25 ? 1.5 : 0;
             }
             k.scared = threat ? 1 : Math.max(0, k.scared - dt * 2);
+            // Running from a hog: the odd "Argh!"
+            if (threat && k.state !== 'return') {
+                k.arghT -= dt;
+                if (k.arghT <= 0) {
+                    k.arghT = rand(1.8, 3.6);
+                    this.say(k, pick(['Argh!', 'Argh!', 'Aaargh!']), 1.0);
+                }
+            }
             const len = Math.hypot(mx, mz);
             k.moving = speed > 0 && len > 0.01 ? 1 : 0;
             if (k.moving) {
@@ -1567,7 +1859,25 @@ class Game {
             const bonus = alive * 20 * this.wave;
             this.score += bonus;
             this.banner('Wave ' + this.wave + ' cleared', alive + ' kids safe  +' + bonus);
-            this.intermission = 3.6;
+            this.intermission = 5;
+            // Victory bacon, cooked until the next hogs show up.
+            if (alive > 0) { this.cooking = true; this.baconT = 0.8; }
+        }
+
+        if (this.cooking) {
+            if (this.hogs.some(h => Math.hypot(h.x, h.z) < ARENA_R)) {
+                this.stopCooking();
+                const k = pick(this.kids.filter(c => !c.gone));
+                if (k) this.say(k, pick(["They're back!", 'Uh oh...', 'Not again!']), 1.4);
+            } else {
+                this.baconT -= dt;
+                if (this.baconT <= 0) {
+                    this.baconT = rand(1.3, 2.2);
+                    const k = pick(this.kids.filter(c => !c.gone && c.state === 'idle'));
+                    if (k) this.say(k, pick(['Bacon!', 'Yum!', 'Smells so good!', 'Is it ready yet?', 'Extra crispy, please!',
+                        'Revenge is tasty!', 'Dibs on the big one!', 'None for me, I am a vegetarian.', 'Best camping trip ever!']), 1.6);
+                }
+            }
         }
 
         this.updateHogs(dt);
@@ -1742,6 +2052,31 @@ class Game {
             f.rotation.y += dt * (2 + i);
         });
         if (Math.random() < dt * 9) this.burst(rand(-0.3, 0.3), 0.8, rand(-0.3, 0.3), 1, 'ember', 0.5, 1.4, 0.06);
+
+        // Bacon pan: held by the farmer while cooking. It only sizzles and steams near the fire.
+        const p = this.player;
+        const cooking = this.cooking && this.state === 'playing';
+        this.panK += ((cooking ? 1 : 0) - this.panK) * Math.min(1, dt * 10);
+        const holding = this.panK > 0.05;
+        const nearFire = cooking && Math.hypot(p.x, p.z) < 3.6;
+        p.mesh.userData.gun.visible = this.vmGun.visible = !holding;
+        for (const pan of [this.heldPan, this.vmPan]) {
+            pan.visible = holding;
+            if (!holding) continue;
+            const base = pan === this.heldPan ? 0.8 : 0.3;
+            pan.scale.setScalar(base * this.panK);
+            pan.userData.bacon.forEach((b, i) => {
+                const k = nearFire ? 1 : 0.2;
+                b.rotation.z = Math.sin(t * 13 + i * 2.1) * 0.07 * k;
+                b.position.y = 0.09 + Math.abs(Math.sin(t * 9 + i * 1.7)) * 0.03 * k;
+            });
+        }
+        if (nearFire && Math.random() < dt * 7) {
+            this.burst(p.x + Math.sin(p.rot) * 1.0 + rand(-0.25, 0.25), 1.4, p.z + Math.cos(p.rot) * 1.0 + rand(-0.25, 0.25), 1, 'smoke', 0.3, 1.1, 0.12);
+        }
+        this.sound.sizzle(nearFire);
+        this.sound.flame(this.state === 'playing' && p.flameT > 0);
+        this.updateTossed(dt);
         this.flash.intensity *= Math.exp(-16 * dt);
         if (this.flash.intensity < 0.02) this.flash.intensity = 0;
 
@@ -1809,6 +2144,7 @@ class Game {
             this.syncMeshes(dt);
         }
         this.updateCamera(dt);
+        this.updateBubbles(dt);
         this.renderer.render(this.scene, this.camera);
     }
 }
