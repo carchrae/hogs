@@ -1,1736 +1,1554 @@
-class HogInvaders {
+/* Hog Invaders: defend the campfire kids from waves of hogs. */
+(() => {
+'use strict';
+
+// ---------------------------------------------------------------- constants
+const ARENA_R = 12;      // clearing the player can walk in
+const SPAWN_R = 17;      // hogs appear here, inside the tree line
+const ESCAPE_R = 15.2;   // a hog carrying a kid past this radius gets away
+const KID_TETHER = 5.5;  // kids never stray further than this from the fire
+const MAG_SIZE = 6;
+const KID_HP = 3;         // pellets a kid can take from the player before going down
+const TAU = Math.PI * 2;
+
+const HOG_TYPES = {
+    hog:    { scale: 1.0,  hp: 3,  speed: 2.3,  turn: 4, zig: 0.25, color: 0xc98f7e, dark: 0x8f5d50, score: 10, drop: 0.06 },
+    piglet: { scale: 0.62, hp: 1,  speed: 3.9,  turn: 7, zig: 0.7,  color: 0xeab0a6, dark: 0xc4837a, score: 15, drop: 0.06 },
+    boar:   { scale: 1.55, hp: 10, speed: 1.75, turn: 3, zig: 0.1,  color: 0x5a4233, dark: 0x2e2019, score: 50, drop: 0.65 }
+};
+
+const rand = (a, b) => a + Math.random() * (b - a);
+const pick = arr => arr[Math.floor(Math.random() * arr.length)];
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+function angleLerp(a, b, t) {
+    const d = (((b - a + Math.PI) % TAU) + TAU) % TAU - Math.PI;
+    return a + d * t;
+}
+// Returns the 0..1 position along segment (x0,z0)-(x1,z1) closest to a circle if it touches it, else -1.
+function segHit(x0, z0, x1, z1, cx, cz, r) {
+    const dx = x1 - x0, dz = z1 - z0;
+    const l2 = dx * dx + dz * dz || 1e-6;
+    const t = clamp(((cx - x0) * dx + (cz - z0) * dz) / l2, 0, 1);
+    const px = x0 + dx * t - cx, pz = z0 + dz * t - cz;
+    return px * px + pz * pz < r * r ? t : -1;
+}
+
+// ---------------------------------------------------------------- shared geometry / materials
+const GEO = {
+    sphere: new THREE.SphereGeometry(0.5, 10, 8),
+    box: new THREE.BoxGeometry(1, 1, 1),
+    cyl: new THREE.CylinderGeometry(0.5, 0.5, 1, 10),
+    cone: new THREE.ConeGeometry(0.5, 1, 7),
+    ico: new THREE.IcosahedronGeometry(0.5, 0),
+    torus: new THREE.TorusGeometry(0.07, 0.024, 5, 10),
+    leg: new THREE.CylinderGeometry(0.5, 0.36, 1, 7).translate(0, -0.5, 0),
+    limb: new THREE.BoxGeometry(1, 1, 1).translate(0, -0.5, 0),
+    tent: new THREE.CylinderGeometry(1, 1, 1, 3)
+};
+const matCache = {};
+function mat(hex, opts) {
+    const key = 's' + hex + (opts ? JSON.stringify(opts) : '');
+    if (!matCache[key]) {
+        const m = new THREE.MeshStandardMaterial(Object.assign({ roughness: 0.92, metalness: 0, flatShading: true }, opts));
+        m.color.setHex(hex).convertSRGBToLinear();
+        matCache[key] = m;
+    }
+    return matCache[key];
+}
+function glow(hex, opts) {
+    const key = 'g' + hex + (opts ? JSON.stringify(opts) : '');
+    if (!matCache[key]) {
+        const m = new THREE.MeshBasicMaterial(Object.assign({ fog: false }, opts));
+        m.color.setHex(hex).convertSRGBToLinear();
+        matCache[key] = m;
+    }
+    return matCache[key];
+}
+function part(geo, material, parent, px, py, pz, sx, sy, sz) {
+    const m = new THREE.Mesh(geo, material);
+    m.position.set(px, py, pz);
+    m.scale.set(sx, sy === undefined ? sx : sy, sz === undefined ? sx : sz);
+    m.castShadow = true;
+    parent.add(m);
+    return m;
+}
+
+// ---------------------------------------------------------------- models (all face +Z)
+function buildHog(type) {
+    const cfg = HOG_TYPES[type];
+    const skin = mat(cfg.color), dark = mat(cfg.dark);
+    const g = new THREE.Group();
+    const body = new THREE.Group();
+    g.add(body);
+    part(GEO.sphere, skin, body, 0, 0.58, 0, 0.8, 0.74, 1.25);
+    const head = new THREE.Group();
+    head.position.set(0, 0.62, 0.62);
+    body.add(head);
+    part(GEO.sphere, skin, head, 0, 0, 0, 0.6, 0.56, 0.6);
+    part(GEO.cyl, dark, head, 0, -0.06, 0.33, 0.3, 0.2, 0.3).rotation.x = Math.PI / 2;
+    part(GEO.box, mat(0x1c1210), head, -0.06, -0.05, 0.435, 0.04, 0.08, 0.02);
+    part(GEO.box, mat(0x1c1210), head, 0.06, -0.05, 0.435, 0.04, 0.08, 0.02);
+    for (const s of [-1, 1]) {
+        const ear = part(GEO.cone, dark, head, s * 0.22, 0.27, -0.05, 0.2, 0.28, 0.1);
+        ear.rotation.z = -s * 0.5;
+        part(GEO.sphere, glow(type === 'boar' ? 0xffb020 : 0xff3a22), head, s * 0.17, 0.08, 0.22, 0.09);
+        const big = type === 'boar' ? 1.7 : 1;
+        const tusk = part(GEO.cone, mat(0xf3ead2), head, s * 0.15, -0.1, 0.3, 0.06 * big, 0.2 * big, 0.06 * big);
+        tusk.rotation.x = 0.5;
+        tusk.rotation.z = -s * 0.3;
+    }
+    const legs = [];
+    for (const [x, z] of [[-0.22, 0.38], [0.22, 0.38], [-0.22, -0.38], [0.22, -0.38]]) {
+        legs.push(part(GEO.leg, dark, g, x, 0.4, z, 0.15, 0.4, 0.15));
+    }
+    const tail = part(GEO.torus, skin, body, 0, 0.74, -0.63, 1);
+    tail.rotation.y = Math.PI / 2;
+    if (type === 'boar') {
+        for (let i = 0; i < 6; i++) part(GEO.cone, mat(0x1d1512), body, 0, 1.0 - Math.abs(i - 2.5) * 0.03, -0.45 + i * 0.18, 0.12, 0.24, 0.12);
+    }
+    g.scale.setScalar(cfg.scale);
+    g.userData = { body, head, legs, tail };
+    return g;
+}
+
+function buildFarmer() {
+    const g = new THREE.Group();
+    const inner = new THREE.Group();
+    g.add(inner);
+    const denim = mat(0x3d5f8f), shirt = mat(0xb3402f), skin = mat(0xe8b48a), straw = mat(0xdcbc6c);
+    const legL = part(GEO.limb, denim, inner, -0.14, 0.78, 0, 0.2, 0.78, 0.22);
+    const legR = part(GEO.limb, denim, inner, 0.14, 0.78, 0, 0.2, 0.78, 0.22);
+    part(GEO.box, mat(0x2a1c12), legL, 0, -1, 0.25, 1.1, 0.14, 1.7);
+    part(GEO.box, mat(0x2a1c12), legR, 0, -1, 0.25, 1.1, 0.14, 1.7);
+    const upper = new THREE.Group();
+    inner.add(upper);
+    part(GEO.box, shirt, upper, 0, 1.12, 0, 0.62, 0.66, 0.36);
+    part(GEO.box, denim, upper, 0, 1.04, 0, 0.46, 0.5, 0.4);
+    const armL = part(GEO.limb, shirt, upper, -0.39, 1.4, 0, 0.16, 0.6, 0.16);
+    const armR = part(GEO.limb, shirt, upper, 0.39, 1.4, 0, 0.16, 0.56, 0.16);
+    armL.rotation.set(-1.35, 0, -0.55);
+    armR.rotation.set(-1.0, 0, 0.25);
+    part(GEO.sphere, skin, upper, 0, 1.7, 0, 0.46);
+    part(GEO.sphere, mat(0x9a9a92), upper, 0, 1.57, 0.13, 0.4, 0.32, 0.3);
+    part(GEO.cyl, straw, upper, 0, 1.88, 0, 1.0, 0.04, 1.0);
+    part(GEO.cyl, straw, upper, 0, 2.0, 0, 0.5, 0.24, 0.5);
+    part(GEO.cyl, shirt, upper, 0, 1.925, 0, 0.53, 0.06, 0.53);
+    const gun = new THREE.Group();
+    gun.position.set(0.14, 1.2, 0.28);
+    upper.add(gun);
+    const metal = mat(0x30353c, { roughness: 0.5, metalness: 0.6 });
+    part(GEO.cyl, metal, gun, -0.035, 0, 0.5, 0.07, 1.0, 0.07).rotation.x = Math.PI / 2;
+    part(GEO.cyl, metal, gun, 0.035, 0, 0.5, 0.07, 1.0, 0.07).rotation.x = Math.PI / 2;
+    part(GEO.box, mat(0x6b4226), gun, 0, -0.05, -0.18, 0.1, 0.17, 0.5);
+    g.userData = { inner, upper, legL, legR, gun };
+    return g;
+}
+
+const KID_SHIRTS = [0xf2c14e, 0x4fb0c6, 0xe26d5c, 0x8ac926, 0xb388eb];
+const KID_HAIR = [0x3b2618, 0xd9a441, 0x1c1a19, 0x8c4a2f, 0x5a3a22];
+function buildKid(i) {
+    const g = new THREE.Group();
+    const inner = new THREE.Group();
+    g.add(inner);
+    const skin = mat(0xf0c29c), shirt = mat(KID_SHIRTS[i % 5]), hair = mat(KID_HAIR[i % 5]), pants = mat(0x39405a);
+    const legL = part(GEO.limb, pants, inner, -0.12, 0.6, 0, 0.18, 0.6, 0.2);
+    const legR = part(GEO.limb, pants, inner, 0.12, 0.6, 0, 0.18, 0.6, 0.2);
+    part(GEO.box, shirt, inner, 0, 0.88, 0, 0.5, 0.56, 0.32);
+    const armL = part(GEO.limb, shirt, inner, -0.32, 1.12, 0, 0.13, 0.46, 0.13);
+    const armR = part(GEO.limb, shirt, inner, 0.32, 1.12, 0, 0.13, 0.46, 0.13);
+    part(GEO.sphere, skin, inner, 0, 1.42, 0, 0.5);
+    part(GEO.sphere, hair, inner, 0, 1.52, -0.04, 0.55, 0.42, 0.55);
+    const alert = part(GEO.cone, glow(0xff3322), g, 0, 3.6, 0, 0.5, 0.8, 0.5);
+    alert.rotation.x = Math.PI;
+    alert.castShadow = false;
+    alert.visible = false;
+    g.scale.setScalar(0.8);
+    g.userData = { inner, legL, legR, armL, armR, alert };
+    return g;
+}
+
+function buildTree() {
+    const g = new THREE.Group();
+    part(GEO.cyl, mat(0x4a3423), g, 0, 1.0, 0, 0.36, 2.0, 0.36);
+    const greens = [0x2f6b3a, 0x3c7d42, 0x275c36];
+    for (let i = 0; i < 4; i++) {
+        const s = rand(1.1, 1.7);
+        part(GEO.ico, mat(pick(greens)), g, rand(-0.5, 0.5), 2.2 + i * 0.35, rand(-0.5, 0.5), s, s * 0.85, s).rotation.y = rand(0, TAU);
+    }
+    return g;
+}
+function buildBush() {
+    const g = new THREE.Group();
+    const greens = [0x2f6b3a, 0x3c7d42, 0x4a8a45];
+    for (let i = 0; i < 4; i++) {
+        const s = rand(0.5, 0.9);
+        part(GEO.ico, mat(pick(greens)), g, rand(-0.4, 0.4), s * 0.35, rand(-0.4, 0.4), s, s * 0.8, s).rotation.y = rand(0, TAU);
+    }
+    return g;
+}
+function buildRock() {
+    const g = new THREE.Group();
+    const s = rand(0.6, 1.1);
+    part(GEO.ico, mat(0x6f7480), g, 0, s * 0.3, 0, s * 1.2, s * 0.8, s).rotation.set(rand(0, 3), rand(0, 3), 0);
+    return g;
+}
+function buildHay() {
+    const g = new THREE.Group();
+    const bale = part(GEO.cyl, mat(0xd2ad4c), g, 0, 0.6, 0, 1.2, 1.1, 1.2);
+    bale.rotation.z = Math.PI / 2;
+    for (const x of [-0.3, 0.3]) part(GEO.cyl, mat(0xa9812f), g, x, 0.6, 0, 1.23, 0.06, 1.23).rotation.z = Math.PI / 2;
+    return g;
+}
+function buildCrate() {
+    const g = new THREE.Group();
+    const wood = mat(0xa8743c), band = mat(0x6b4226);
+    const stack = Math.random() > 0.5 ? 2 : 1;
+    for (let i = 0; i < stack; i++) {
+        const c = new THREE.Group();
+        c.position.y = i * 0.86;
+        c.rotation.y = i * 0.5;
+        const k = i ? 0.8 : 1;
+        part(GEO.box, wood, c, 0, 0.43 * k, 0, 0.86 * k);
+        part(GEO.box, band, c, 0, 0.43 * k, 0, 0.9 * k, 0.1 * k, 0.9 * k);
+        part(GEO.box, band, c, 0, 0.8 * k, 0, 0.9 * k, 0.08 * k, 0.9 * k);
+        g.add(c);
+    }
+    return g;
+}
+function buildCar() {
+    const g = new THREE.Group();
+    const paint = mat(pick([0x8a3b2a, 0x3f6f73, 0x8c7a3a]), { roughness: 0.6 }), rust = mat(0x6e3f24), tire = mat(0x17181b);
+    part(GEO.box, paint, g, 0, 0.55, 0, 1.15, 0.5, 2.5);
+    part(GEO.box, paint, g, 0, 1.0, -0.15, 1.05, 0.5, 1.2);
+    part(GEO.box, mat(0x9fc4d6, { roughness: 0.2 }), g, 0, 1.02, -0.15, 1.08, 0.34, 0.95);
+    part(GEO.box, rust, g, 0.3, 0.72, 0.9, 0.5, 0.2, 0.6);
+    part(GEO.box, rust, g, -0.45, 0.5, -0.6, 0.3, 0.3, 0.7);
+    for (const x of [-0.58, 0.58]) for (const z of [-0.8, 0.8]) {
+        part(GEO.cyl, tire, g, x, 0.3, z, 0.6, 0.2, 0.6).rotation.z = Math.PI / 2;
+    }
+    part(GEO.sphere, mat(0xd8d2b0), g, -0.38, 0.6, 1.26, 0.2, 0.2, 0.06);
+    part(GEO.sphere, mat(0xd8d2b0), g, 0.38, 0.6, 1.26, 0.2, 0.2, 0.06);
+    g.rotation.z = rand(-0.04, 0.04);
+    return g;
+}
+
+// ---------------------------------------------------------------- audio
+class Sound {
     constructor() {
-        this.scene = new THREE.Scene();
-        this.camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+        this.muted = false;
+        this.files = {};
+        this.lastSqueal = 0;
+        const load = (name, vol) => {
+            const a = new Audio('sounds/' + name);
+            a.preload = 'auto';
+            a.volume = vol;
+            this.files[name] = a;
+        };
+        this.deaths = ['pig_hit1.mp3', 'pig_hit2.mp3', 'hit-1.wav', 'hit-2.wav', 'hit-3.wav'];
+        this.grunts = ['pig_idle.mp3', 'pig_idle2.mp3', 'pig_idle3.mp3', 'pig_idle4.mp3'];
+        this.bigDeaths = ['die-1.wav', 'die-2.wav', 'belch.wav'];
+        this.deaths.forEach(n => load(n, 0.55));
+        this.grunts.forEach(n => load(n, 0.35));
+        this.bigDeaths.forEach(n => load(n, 0.7));
+    }
+    unlock() {
+        if (this.ac) { this.ac.resume(); return; }
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        this.ac = new AC();
+        const len = this.ac.sampleRate;
+        this.noise = this.ac.createBuffer(1, len, len);
+        const d = this.noise.getChannelData(0);
+        for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+        this.master = this.ac.createGain();
+        this.master.gain.value = 0.8;
+        this.master.connect(this.ac.destination);
+    }
+    file(name, vol) {
+        if (this.muted || !this.files[name]) return;
+        const a = this.files[name].cloneNode();
+        a.volume = vol === undefined ? this.files[name].volume : vol;
+        a.play().catch(() => {});
+    }
+    squeal(big) {
+        const now = performance.now();
+        if (now - this.lastSqueal < 90) return;
+        this.lastSqueal = now;
+        this.file(pick(big ? this.bigDeaths : this.deaths));
+    }
+    grunt(vol) { this.file(pick(this.grunts), vol); }
+    burst(vol, dur, f0, f1, type) {
+        if (this.muted || !this.ac) return;
+        const t = this.ac.currentTime;
+        const src = this.ac.createBufferSource();
+        src.buffer = this.noise;
+        const filter = this.ac.createBiquadFilter();
+        filter.type = type || 'lowpass';
+        filter.frequency.setValueAtTime(f0, t);
+        filter.frequency.exponentialRampToValueAtTime(f1, t + dur);
+        const gain = this.ac.createGain();
+        gain.gain.setValueAtTime(vol, t);
+        gain.gain.exponentialRampToValueAtTime(0.001, t + dur);
+        src.connect(filter); filter.connect(gain); gain.connect(this.master);
+        src.start(t, Math.random() * 0.5, dur + 0.05);
+    }
+    tone(vol, dur, f0, f1, type, delay) {
+        if (this.muted || !this.ac) return;
+        const t = this.ac.currentTime + (delay || 0);
+        const osc = this.ac.createOscillator();
+        osc.type = type || 'sine';
+        osc.frequency.setValueAtTime(f0, t);
+        osc.frequency.exponentialRampToValueAtTime(f1, t + dur);
+        const gain = this.ac.createGain();
+        gain.gain.setValueAtTime(vol, t);
+        gain.gain.exponentialRampToValueAtTime(0.001, t + dur);
+        osc.connect(gain); gain.connect(this.master);
+        osc.start(t); osc.stop(t + dur + 0.02);
+    }
+    shot() { this.burst(0.7, 0.3, 3200, 300); this.tone(0.6, 0.18, 140, 40); }
+    click() { this.burst(0.25, 0.04, 3000, 1500, 'highpass'); }
+    pump() { this.click(); setTimeout(() => this.burst(0.2, 0.07, 1800, 700, 'bandpass'), 110); }
+    boom() { this.burst(1.0, 0.9, 1800, 60); this.tone(0.9, 0.6, 90, 25); }
+    pickup() { this.tone(0.25, 0.12, 520, 780, 'triangle'); this.tone(0.25, 0.18, 780, 1170, 'triangle', 0.09); }
+    rescue() { this.tone(0.2, 0.12, 660, 660, 'triangle'); this.tone(0.2, 0.2, 990, 990, 'triangle', 0.1); }
+    lost() { this.tone(0.35, 0.5, 330, 110, 'sawtooth'); }
+    oof() { this.tone(0.4, 0.2, 180, 70, 'square'); }
+}
+
+// ---------------------------------------------------------------- game
+class Game {
+    constructor() {
+        this.$ = id => document.getElementById(id);
+        this.state = 'menu';
+        this.mode = 'top';      // 'top' (top-down) or 'fps' (first person)
+        this.fpsView = false;   // true while the first-person camera is in use
+        this.hard = false;      // hard mode: the player's pellets hurt the kids too
+        this.pitch = 0;
+        this.time = 0;
+        this.keys = {};
+        this.mouse = new THREE.Vector2(0, 0.3);
+        this.firing = false;
+        this.aim = new THREE.Vector3(0, 0, -5);
+        this.shake = 0;
+        this.sound = new Sound();
+
+        this.hogs = []; this.corpses = []; this.kids = []; this.pellets = [];
+        this.particles = []; this.pickups = []; this.obstacles = []; this.queue = [];
+
+        this.initRenderer();
+        this.buildWorld();
+        this.buildHud();
+        this.player = { mesh: buildFarmer() };
+        this.scene.add(this.player.mesh);
+        this.reset();
+        this.bindInput();
+
+        this.last = performance.now();
+        requestAnimationFrame(t => this.loop(t));
+    }
+
+    // ------------------------------------------------------------ setup
+    initRenderer() {
         this.renderer = new THREE.WebGLRenderer({ antialias: true });
-        this.bullets = [];
-        this.hogs = [];
-        this.children = [];
-        this.obstacles = [];
-        this.score = 0;
-        this.childrenRemaining = 5;
-        this.spotlightAngle = 0;
-        
-        this.setupSounds();
-
-        this.init();
-        this.setupLights();
-        this.createPlayer();
-        this.createChildren();
-        this.createObstacles();
-        this.createGroundGrid();
-        this.createHogs();
-        this.setupControls();
-        
-
-        this.animate();
-    }
-    
-    init() {
+        this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
         this.renderer.setSize(window.innerWidth, window.innerHeight);
-        this.renderer.setClearColor(0xC0C0C0);
-        document.getElementById('gameContainer').appendChild(this.renderer.domElement);
-        
-        this.camera.position.z = 10;
-        this.camera.position.y = -5;
-        this.camera.lookAt(0, 0, 0);
-        
-        // Add dynamic fog effect
-        this.scene.fog = new THREE.FogExp2(0xC0C0C0, 0.08);
-        this.fogDensity = 0.08;
-        this.fogTime = 0;
-        
-        window.addEventListener('resize', () => this.onWindowResize(), false);
-    }
-    
-    setupLights() {
-        // Very dim ambient light
-        const ambientLight = new THREE.AmbientLight(0x202020, 0.1);
-        this.scene.add(ambientLight);
-        
-        // Minimal directional light
-        const directionalLight = new THREE.DirectionalLight(0xffffff, 0.1);
-        directionalLight.position.set(0, 10, 5);
-        this.scene.add(directionalLight);
-        
-        // Extremely bright swinging spotlight
-        this.spotlight = new THREE.SpotLight(0xffffff, 15);
-        this.spotlight.position.set(0, 8, 2);
-        this.spotlight.angle = Math.PI / 4;
-        this.spotlight.penumbra = 0.3;
-        this.spotlight.decay = 2;
-        this.spotlight.distance = 15;
-        this.spotlight.castShadow = true;
-        
-        // Target for the spotlight
-        this.spotlightTarget = new THREE.Object3D();
-        this.spotlightTarget.position.set(0, 2, 0);
-        this.scene.add(this.spotlightTarget);
-        this.spotlight.target = this.spotlightTarget;
-        
-        this.scene.add(this.spotlight);
-        
-        // Bright light specifically for children
-        this.childrenLight = new THREE.DirectionalLight(0xffffff, 3);
-        this.childrenLight.position.set(0, 5, 5);
-        this.childrenLight.target.position.set(0, -3.5, 0);
-        this.scene.add(this.childrenLight);
-        this.scene.add(this.childrenLight.target);
-    }
-    
-    setupSounds() {
-        // Use short pig death sounds from the sounds folder
-        this.deathSounds = [
-            'sounds/pig_hit1.mp3',
-            'sounds/pig_hit2.mp3',
-            'sounds/hit-1.wav',
-            'sounds/hit-2.wav',
-            'sounds/hit-3.wav',
-            'sounds/belch.wav'
-        ];
-        
-        // Preload all death sounds
-        this.squealSounds = [];
-        this.deathSounds.forEach(soundPath => {
-            const audio = new Audio(soundPath);
-            audio.volume = 0.8;
-            audio.preload = 'auto';
-            this.squealSounds.push(audio);
+        this.renderer.outputEncoding = THREE.sRGBEncoding;
+        this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+        this.renderer.toneMappingExposure = 1.25;
+        this.renderer.shadowMap.enabled = true;
+        this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+        this.$('gameContainer').appendChild(this.renderer.domElement);
+
+        this.scene = new THREE.Scene();
+        const night = new THREE.Color(0x0a1022).convertSRGBToLinear();
+        this.scene.background = night;
+        this.scene.fog = new THREE.FogExp2(night.getHex(), 0.03);
+
+        this.camera = new THREE.PerspectiveCamera(46, window.innerWidth / window.innerHeight, 0.5, 120);
+        this.camTarget = new THREE.Vector3(0, 0, 0);
+        this.raycaster = new THREE.Raycaster();
+        this.groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+
+        window.addEventListener('resize', () => {
+            this.camera.aspect = window.innerWidth / window.innerHeight;
+            this.camera.updateProjectionMatrix();
+            this.renderer.setSize(window.innerWidth, window.innerHeight);
         });
     }
-    
-    
-    playRandomSqueal() {
-        const randomIndex = Math.floor(Math.random() * this.squealSounds.length);
-        const audio = this.squealSounds[randomIndex];
-        
-        try {
-            // Reset audio to beginning and play
-            audio.currentTime = 0;
-            audio.play().catch(e => {
-                // Ignore errors if audio can't play (browser restrictions)
-                console.log('Audio play failed:', e);
-            });
-        } catch (e) {
-            console.log('Audio setup failed:', e);
-        }
-    }
-    
-    createPlayer() {
-        this.player = this.createRuralMan();
-        this.player.position.set(0, -4, 0);
-        this.scene.add(this.player);
-    }
-    
-    createRuralMan() {
-        const group = new THREE.Group();
-        
-        // Head
-        const headGeometry = new THREE.SphereGeometry(0.2, 8, 8);
-        const headMaterial = new THREE.MeshLambertMaterial({ color: 0xFFDBB0 });
-        const head = new THREE.Mesh(headGeometry, headMaterial);
-        head.position.y = 0.6;
-        group.add(head);
-        
-        // Hat
-        const hatGeometry = new THREE.CylinderGeometry(0.25, 0.25, 0.1, 8);
-        const hatMaterial = new THREE.MeshLambertMaterial({ color: 0x8B4513 });
-        const hat = new THREE.Mesh(hatGeometry, hatMaterial);
-        hat.position.y = 0.75;
-        group.add(hat);
-        
-        // Hat brim
-        const brimGeometry = new THREE.CylinderGeometry(0.35, 0.35, 0.02, 8);
-        const brimMaterial = new THREE.MeshLambertMaterial({ color: 0x654321 });
-        const brim = new THREE.Mesh(brimGeometry, brimMaterial);
-        brim.position.y = 0.7;
-        group.add(brim);
-        
-        // Body (torso)
-        const bodyGeometry = new THREE.CylinderGeometry(0.15, 0.2, 0.5, 8);
-        const bodyMaterial = new THREE.MeshLambertMaterial({ color: 0x4169E1 });
-        const body = new THREE.Mesh(bodyGeometry, bodyMaterial);
-        body.position.y = 0.15;
-        group.add(body);
-        
-        // Arms
-        const armGeometry = new THREE.CylinderGeometry(0.05, 0.05, 0.3, 6);
-        const armMaterial = new THREE.MeshLambertMaterial({ color: 0xFFDBB0 });
-        
-        const leftArm = new THREE.Mesh(armGeometry, armMaterial);
-        leftArm.position.set(-0.25, 0.25, 0);
-        leftArm.rotation.z = Math.PI / 4;
-        group.add(leftArm);
-        
-        const rightArm = new THREE.Mesh(armGeometry, armMaterial);
-        rightArm.position.set(0.25, 0.25, 0);
-        rightArm.rotation.z = -Math.PI / 4;
-        group.add(rightArm);
-        
-        // Legs
-        const legGeometry = new THREE.CylinderGeometry(0.06, 0.06, 0.4, 6);
-        const legMaterial = new THREE.MeshLambertMaterial({ color: 0x8B4513 });
-        
-        const leftLeg = new THREE.Mesh(legGeometry, legMaterial);
-        leftLeg.position.set(-0.1, -0.3, 0);
-        group.add(leftLeg);
-        
-        const rightLeg = new THREE.Mesh(legGeometry, legMaterial);
-        rightLeg.position.set(0.1, -0.3, 0);
-        group.add(rightLeg);
-        
-        // Shotgun
-        const shotgunBarrelGeometry = new THREE.CylinderGeometry(0.03, 0.03, 0.8, 8);
-        const shotgunMaterial = new THREE.MeshLambertMaterial({ color: 0x2F4F4F });
-        const shotgunBarrel = new THREE.Mesh(shotgunBarrelGeometry, shotgunMaterial);
-        shotgunBarrel.position.set(0.15, 0.3, 0.4);
-        shotgunBarrel.rotation.x = -Math.PI / 6;
-        group.add(shotgunBarrel);
-        
-        // Shotgun stock
-        const stockGeometry = new THREE.BoxGeometry(0.08, 0.15, 0.3);
-        const stockMaterial = new THREE.MeshLambertMaterial({ color: 0x8B4513 });
-        const stock = new THREE.Mesh(stockGeometry, stockMaterial);
-        stock.position.set(0.1, 0.15, -0.1);
-        stock.rotation.x = -Math.PI / 6;
-        group.add(stock);
-        
-        // Beard
-        const beardGeometry = new THREE.SphereGeometry(0.08, 6, 6);
-        const beardMaterial = new THREE.MeshLambertMaterial({ color: 0x696969 });
-        const beard = new THREE.Mesh(beardGeometry, beardMaterial);
-        beard.position.set(0, 0.5, 0.15);
-        beard.scale.y = 1.5;
-        group.add(beard);
-        
-        // Eyes
-        const eyeGeometry = new THREE.SphereGeometry(0.02, 6, 6);
-        const eyeMaterial = new THREE.MeshLambertMaterial({ color: 0x000000 });
-        
-        const leftEye = new THREE.Mesh(eyeGeometry, eyeMaterial);
-        leftEye.position.set(-0.07, 0.62, 0.18);
-        group.add(leftEye);
-        
-        const rightEye = new THREE.Mesh(eyeGeometry, eyeMaterial);
-        rightEye.position.set(0.07, 0.62, 0.18);
-        group.add(rightEye);
-        
-        return group;
-    }
-    
-    createChildren() {
-        const positions = [
-            { x: -2, y: -3.5 },
-            { x: -1, y: -3.5 },
-            { x: 0, y: -3.5 },
-            { x: 1, y: -3.5 },
-            { x: 2, y: -3.5 }
-        ];
-        
-        positions.forEach((pos, index) => {
-            const child = this.createChild();
-            child.position.set(pos.x, pos.y, 0);
-            child.userData = { 
-                id: index,
-                originalX: pos.x,
-                originalY: pos.y,
-                runSpeed: 0.02 + Math.random() * 0.03,
-                bobPhase: Math.random() * Math.PI * 2,
-                animationOffset: Math.random() * Math.PI * 2,
-                changeDirectionTimer: Math.random() * 2,
-                targetX: pos.x,
-                targetY: pos.y,
-                panicLevel: 0,
-                fleeDirection: { x: 0, y: 0 },
-                lastSafeDirection: { x: 0, y: -1 }
-            };
-            this.children.push(child);
-            this.scene.add(child);
-        });
-    }
-    
-    createChild() {
-        const group = new THREE.Group();
-        
-        // Head
-        const headGeometry = new THREE.SphereGeometry(0.15, 8, 8);
-        const headMaterial = new THREE.MeshLambertMaterial({ color: 0xFFDBB0 });
-        const head = new THREE.Mesh(headGeometry, headMaterial);
-        head.position.y = 0.25;
-        group.add(head);
-        
-        // Body
-        const bodyGeometry = new THREE.CylinderGeometry(0.08, 0.12, 0.3, 8);
-        const bodyMaterial = new THREE.MeshLambertMaterial({ color: 0x4169E1 });
-        const body = new THREE.Mesh(bodyGeometry, bodyMaterial);
-        body.position.y = 0;
-        group.add(body);
-        
-        // Arms
-        const armGeometry = new THREE.CylinderGeometry(0.03, 0.03, 0.15, 6);
-        const armMaterial = new THREE.MeshLambertMaterial({ color: 0xFFDBB0 });
-        
-        const leftArm = new THREE.Mesh(armGeometry, armMaterial);
-        leftArm.position.set(-0.12, 0.05, 0);
-        leftArm.rotation.z = Math.PI / 6;
-        group.add(leftArm);
-        
-        const rightArm = new THREE.Mesh(armGeometry, armMaterial);
-        rightArm.position.set(0.12, 0.05, 0);
-        rightArm.rotation.z = -Math.PI / 6;
-        group.add(rightArm);
-        
-        // Legs
-        const legGeometry = new THREE.CylinderGeometry(0.04, 0.04, 0.2, 6);
-        const legMaterial = new THREE.MeshLambertMaterial({ color: 0x8B4513 });
-        
-        const leftLeg = new THREE.Mesh(legGeometry, legMaterial);
-        leftLeg.position.set(-0.06, -0.25, 0);
-        group.add(leftLeg);
-        
-        const rightLeg = new THREE.Mesh(legGeometry, legMaterial);
-        rightLeg.position.set(0.06, -0.25, 0);
-        group.add(rightLeg);
-        
-        // Eyes
-        const eyeGeometry = new THREE.SphereGeometry(0.02, 6, 6);
-        const eyeMaterial = new THREE.MeshLambertMaterial({ color: 0x000000 });
-        
-        const leftEye = new THREE.Mesh(eyeGeometry, eyeMaterial);
-        leftEye.position.set(-0.05, 0.28, 0.12);
-        group.add(leftEye);
-        
-        const rightEye = new THREE.Mesh(eyeGeometry, eyeMaterial);
-        rightEye.position.set(0.05, 0.28, 0.12);
-        group.add(rightEye);
-        
-        // Hair
-        const hairGeometry = new THREE.SphereGeometry(0.16, 8, 6);
-        const hairMaterial = new THREE.MeshLambertMaterial({ color: 0x8B4513 });
-        const hair = new THREE.Mesh(hairGeometry, hairMaterial);
-        hair.position.y = 0.35;
-        hair.scale.y = 0.6;
-        group.add(hair);
-        
-        return group;
-    }
-    
-    createBonePile(position) {
-        const group = new THREE.Group();
-        
-        // Create various bone shapes
-        const boneColor = 0xF5F5DC; // Bone white
-        
-        // Long bones
-        for (let i = 0; i < 4; i++) {
-            const boneGeometry = new THREE.CylinderGeometry(0.02, 0.02, 0.2, 6);
-            const boneMaterial = new THREE.MeshLambertMaterial({ color: boneColor });
-            const bone = new THREE.Mesh(boneGeometry, boneMaterial);
-            
-            bone.position.set(
-                (Math.random() - 0.5) * 0.3,
-                0.05 + Math.random() * 0.1,
-                (Math.random() - 0.5) * 0.3
-            );
-            bone.rotation.set(
-                Math.random() * Math.PI,
-                Math.random() * Math.PI,
-                Math.random() * Math.PI
-            );
-            
-            group.add(bone);
-        }
-        
-        // Skull
-        const skullGeometry = new THREE.SphereGeometry(0.08, 8, 8);
-        const skullMaterial = new THREE.MeshLambertMaterial({ color: boneColor });
-        const skull = new THREE.Mesh(skullGeometry, skullMaterial);
-        skull.position.set(
-            (Math.random() - 0.5) * 0.2,
-            0.08,
-            (Math.random() - 0.5) * 0.2
+
+    buildWorld() {
+        const scene = this.scene;
+
+        // Lights: moon, sky bounce, campfire, flashlight, and one reusable flash.
+        scene.add(new THREE.HemisphereLight(0x7f96d9, 0x1a2414, 0.9));
+        const moon = new THREE.DirectionalLight(0x9db4ff, 0.85);
+        moon.position.set(-14, 22, 8);
+        moon.castShadow = true;
+        moon.shadow.mapSize.set(2048, 2048);
+        const sc = moon.shadow.camera;
+        sc.left = -20; sc.right = 20; sc.top = 20; sc.bottom = -20; sc.near = 1; sc.far = 60;
+        moon.shadow.bias = -0.0015;
+        scene.add(moon);
+
+        this.fireLight = new THREE.PointLight(0xff8a3c, 2.4, 20, 1.6);
+        this.fireLight.position.set(0, 1.3, 0);
+        scene.add(this.fireLight);
+
+        this.torch = new THREE.SpotLight(0xfff0cf, 5, 26, 0.55, 0.55, 1);
+        scene.add(this.torch, this.torch.target);
+
+        this.flash = new THREE.PointLight(0xffd27a, 0, 14, 2);
+        scene.add(this.flash);
+
+        // Ground
+        const ground = new THREE.Mesh(
+            new THREE.PlaneGeometry(90, 90),
+            new THREE.MeshStandardMaterial({ map: this.makeGroundTexture(), roughness: 1, metalness: 0 })
         );
-        skull.scale.set(1, 0.8, 1.2);
-        group.add(skull);
-        
-        // Rib cage pieces
+        ground.rotation.x = -Math.PI / 2;
+        ground.receiveShadow = true;
+        scene.add(ground);
+
+        // Campfire
+        const fire = new THREE.Group();
+        for (let i = 0; i < 9; i++) {
+            const a = i / 9 * TAU;
+            part(GEO.ico, mat(0x70747c), fire, Math.cos(a) * 0.75, 0.1, Math.sin(a) * 0.75, rand(0.3, 0.42), 0.26, 0.34).rotation.y = rand(0, 3);
+        }
+        for (let i = 0; i < 4; i++) {
+            const log = part(GEO.cyl, mat(0x3a2718), fire, 0, 0.2, 0, 0.16, 1.1, 0.16);
+            log.rotation.set(Math.PI / 2 - 0.35, i / 4 * TAU, 0, 'YXZ');
+        }
+        this.flames = [];
+        const flameMats = [glow(0xff5a14, { transparent: true, opacity: 0.9 }), glow(0xff9a24, { transparent: true, opacity: 0.9 }), glow(0xffe07a, { transparent: true, opacity: 0.95 })];
         for (let i = 0; i < 3; i++) {
-            const ribGeometry = new THREE.TorusGeometry(0.06, 0.01, 4, 8);
-            const ribMaterial = new THREE.MeshLambertMaterial({ color: boneColor });
-            const rib = new THREE.Mesh(ribGeometry, ribMaterial);
-            
-            rib.position.set(
-                (Math.random() - 0.5) * 0.25,
-                0.03 + i * 0.02,
-                (Math.random() - 0.5) * 0.25
-            );
-            rib.rotation.x = Math.PI / 2 + (Math.random() - 0.5) * 0.5;
-            rib.rotation.y = Math.random() * Math.PI;
-            rib.scale.multiplyScalar(0.5 + Math.random() * 0.5);
-            
-            group.add(rib);
+            const f = part(GEO.cone, flameMats[i], fire, 0, 0.5, 0, 0.6 - i * 0.16, 1.1 - i * 0.2, 0.6 - i * 0.16);
+            f.castShadow = false;
+            this.flames.push(f);
         }
-        
-        // Small bone fragments
-        for (let i = 0; i < 6; i++) {
-            const fragmentGeometry = new THREE.BoxGeometry(0.03, 0.01, 0.08);
-            const fragmentMaterial = new THREE.MeshLambertMaterial({ color: boneColor });
-            const fragment = new THREE.Mesh(fragmentGeometry, fragmentMaterial);
-            
-            fragment.position.set(
-                (Math.random() - 0.5) * 0.4,
-                0.01,
-                (Math.random() - 0.5) * 0.4
-            );
-            fragment.rotation.set(
-                Math.random() * Math.PI,
-                Math.random() * Math.PI,
-                Math.random() * Math.PI
-            );
-            
-            group.add(fragment);
-        }
-        
-        group.position.copy(position);
-        return group;
-    }
-    
-    createObstacles() {
-        // Place obstacles randomly around the battlefield
-        this.createBushes();
-        this.createTrees();
-        this.createOldCars();
-        this.createBoxes();
-    }
-    
-    createBushes() {
-        const bushCount = 8;
-        for (let i = 0; i < bushCount; i++) {
-            const bush = this.createBush();
-            this.placeObstacleRandomly(bush);
-            this.obstacles.push(bush);
-            this.scene.add(bush);
-        }
-    }
-    
-    createBush() {
-        const group = new THREE.Group();
-        
-        // Main bush body - large green sphere
-        const bushGeometry = new THREE.SphereGeometry(0.4, 8, 6);
-        const bushMaterial = new THREE.MeshLambertMaterial({ color: 0x228B22 });
-        const bush = new THREE.Mesh(bushGeometry, bushMaterial);
-        bush.position.y = 0.2;
-        bush.scale.set(1, 0.6, 1); // Flatten slightly
-        group.add(bush);
-        
-        // Add smaller bushes for irregular shape
-        for (let i = 0; i < 3; i++) {
-            const smallBushGeometry = new THREE.SphereGeometry(0.2, 6, 4);
-            const smallBush = new THREE.Mesh(smallBushGeometry, bushMaterial);
-            smallBush.position.set(
-                (Math.random() - 0.5) * 0.6,
-                0.1 + Math.random() * 0.2,
-                (Math.random() - 0.5) * 0.6
-            );
-            group.add(smallBush);
-        }
-        
-        group.userData = { type: 'bush', radius: 0.5 };
-        return group;
-    }
-    
-    createTrees() {
-        const treeCount = 4;
-        for (let i = 0; i < treeCount; i++) {
-            const tree = this.createTree();
-            this.placeObstacleRandomly(tree);
-            this.obstacles.push(tree);
-            this.scene.add(tree);
-        }
-    }
-    
-    createTree() {
-        const group = new THREE.Group();
-        
-        // Tree trunk - positioned to sit on ground and point upward
-        const trunkGeometry = new THREE.CylinderGeometry(0.1, 0.15, 1.5, 8);
-        const trunkMaterial = new THREE.MeshLambertMaterial({ color: 0x8B4513 });
-        const trunk = new THREE.Mesh(trunkGeometry, trunkMaterial);
-        trunk.position.y = 0.75;
-        group.add(trunk);
-        
-        // Tree crown - positioned at the top end of the rotated trunk
-        const crownGeometry = new THREE.SphereGeometry(0.6, 8, 6);
-        const crownMaterial = new THREE.MeshLambertMaterial({ color: 0x32CD32 });
-        const crown = new THREE.Mesh(crownGeometry, crownMaterial);
-        crown.position.y = 1.3;
-        crown.scale.set(1, 0.8, 1);
-        group.add(crown);
-        
-        // Additional crown layers for fuller tree
-        const crown2 = new THREE.Mesh(crownGeometry, crownMaterial);
-        crown2.position.set(0.2, 1.1, 0.1);
-        crown2.scale.set(0.7, 0.6, 0.7);
-        group.add(crown2);
-        
-        group.userData = { type: 'tree', radius: 0.8 };
-        return group;
-    }
-    
-    createOldCars() {
-        const carCount = 3;
-        for (let i = 0; i < carCount; i++) {
-            const car = this.createOldCar();
-            this.placeObstacleRandomly(car);
-            this.obstacles.push(car);
-            this.scene.add(car);
-        }
-    }
-    
-    createOldCar() {
-        const group = new THREE.Group();
-        
-        // Main car body
-        const bodyGeometry = new THREE.BoxGeometry(2, 0.8, 1);
-        const bodyMaterial = new THREE.MeshLambertMaterial({ color: 0x8B0000 }); // Dark red
-        const body = new THREE.Mesh(bodyGeometry, bodyMaterial);
-        body.position.y = 0.4;
-        group.add(body);
-        
-        // Car roof
-        const roofGeometry = new THREE.BoxGeometry(1.2, 0.6, 0.9);
-        const roofMaterial = new THREE.MeshLambertMaterial({ color: 0x696969 });
-        const roof = new THREE.Mesh(roofGeometry, roofMaterial);
-        roof.position.y = 0.9;
-        group.add(roof);
-        
-        // Wheels
-        const wheelGeometry = new THREE.CylinderGeometry(0.2, 0.2, 0.1, 8);
-        const wheelMaterial = new THREE.MeshLambertMaterial({ color: 0x2F4F4F });
-        
-        const wheelPositions = [
-            [-0.7, 0.2, -0.6],
-            [-0.7, 0.2, 0.6],
-            [0.7, 0.2, -0.6],
-            [0.7, 0.2, 0.6]
-        ];
-        
-        wheelPositions.forEach(pos => {
-            const wheel = new THREE.Mesh(wheelGeometry, wheelMaterial);
-            wheel.position.set(pos[0], pos[1], pos[2]);
-            wheel.rotation.z = Math.PI / 2;
-            group.add(wheel);
-        });
-        
-        // Add rust/damage details
-        const rustGeometry = new THREE.BoxGeometry(0.3, 0.1, 0.1);
-        const rustMaterial = new THREE.MeshLambertMaterial({ color: 0xA0522D });
-        const rust = new THREE.Mesh(rustGeometry, rustMaterial);
-        rust.position.set(0.5, 0.3, 0.5);
-        group.add(rust);
-        
-        group.userData = { type: 'car', radius: 1.2 };
-        return group;
-    }
-    
-    createBoxes() {
-        const boxCount = 6;
-        for (let i = 0; i < boxCount; i++) {
-            const box = this.createBox();
-            this.placeObstacleRandomly(box);
-            this.obstacles.push(box);
-            this.scene.add(box);
-        }
-    }
-    
-    createBox() {
-        const group = new THREE.Group();
-        
-        // Main crate
-        const boxGeometry = new THREE.BoxGeometry(0.6, 0.6, 0.6);
-        const boxMaterial = new THREE.MeshLambertMaterial({ color: 0xD2691E });
-        const box = new THREE.Mesh(boxGeometry, boxMaterial);
-        box.position.y = 0.3;
-        group.add(box);
-        
-        // Wood planks detail
-        const plankGeometry = new THREE.BoxGeometry(0.65, 0.05, 0.65);
-        const plankMaterial = new THREE.MeshLambertMaterial({ color: 0x8B4513 });
-        
-        for (let i = 0; i < 3; i++) {
-            const plank = new THREE.Mesh(plankGeometry, plankMaterial);
-            plank.position.y = 0.1 + i * 0.2;
-            group.add(plank);
-        }
-        
-        // Sometimes stack boxes
-        if (Math.random() > 0.5) {
-            const topBox = new THREE.Mesh(boxGeometry, boxMaterial);
-            topBox.position.y = 0.9;
-            topBox.rotation.y = Math.PI / 4; // Rotate slightly
-            group.add(topBox);
-            
-            group.userData = { type: 'boxes', radius: 0.4 };
-        } else {
-            group.userData = { type: 'box', radius: 0.4 };
-        }
-        
-        return group;
-    }
-    
-    placeObstacleRandomly(obstacle) {
-        const maxAttempts = 50;
-        let placed = false;
-        
-        for (let attempt = 0; attempt < maxAttempts && !placed; attempt++) {
-            // Random position in battlefield area
-            const x = (Math.random() - 0.5) * 18; // -9 to 9
-            const y = Math.random() * 5 + 0.5; // 0.5 to 5.5
-            const z = 0; // (Math.random() - 0.5) * 12; // -6 to 6
-            
-            // Check if position is clear
-            let tooClose = false;
-            
-            // Check distance from children starting positions
-            const childPositions = [
-                { x: -2, y: -3.5 }, { x: -1, y: -3.5 }, { x: 0, y: -3.5 },
-                { x: 1, y: -3.5 }, { x: 2, y: -3.5 }
-            ];
-            
-            for (const childPos of childPositions) {
-                const distance = Math.sqrt((x - childPos.x) ** 2 + (y - childPos.y) ** 2);
-                if (distance < 2) {
-                    tooClose = true;
+        scene.add(fire);
+        this.obstacles.push({ x: 0, z: 0, r: 0.85, bullets: false });
+
+        // Tent
+        const tent = new THREE.Group();
+        const canvasMat = mat(0xc9603a);
+        const shell = part(GEO.tent, canvasMat, tent, 0, 0.62, 0, 1.25, 2.6, 1.25);
+        shell.rotation.set(Math.PI / 2, 0, 0);
+        shell.rotation.z = Math.PI;
+        part(GEO.box, mat(0x1b1410), tent, 0, 0.4, 1.31, 0.7, 0.8, 0.02);
+        tent.position.set(4.6, 0, -4.4);
+        tent.rotation.y = -0.8;
+        scene.add(tent);
+        this.obstacles.push({ x: 4.6, z: -4.4, r: 1.45, bullets: true });
+
+        // Scattered cover
+        const placed = [{ x: 0, z: 0, r: 4.2 }, { x: 4.6, z: -4.4, r: 2 }, { x: 0, z: 3.5, r: 1.5 }];
+        const scatter = (count, build, r, bullets, minR, maxR) => {
+            for (let i = 0; i < count; i++) {
+                for (let tries = 0; tries < 40; tries++) {
+                    const a = rand(0, TAU), d = rand(minR, maxR);
+                    const x = Math.cos(a) * d, z = Math.sin(a) * d;
+                    if (placed.some(p => Math.hypot(p.x - x, p.z - z) < p.r + r + 1.3)) continue;
+                    const m = build();
+                    m.position.set(x, 0, z);
+                    m.rotation.y = rand(0, TAU);
+                    scene.add(m);
+                    placed.push({ x, z, r });
+                    if (bullets !== null) {
+                        this.obstacles.push({ x, z, r, bullets });
+                    }
                     break;
                 }
             }
-            
-            // Check distance from player starting position
-            if (!tooClose) {
-                const playerDistance = Math.sqrt(x ** 2 + (y + 4) ** 2);
-                if (playerDistance < 2) {
-                    tooClose = true;
+        };
+        scatter(2, buildCar, 1.3, true, 6, 10.5);
+        scatter(4, buildTree, 0.4, true, 6, 11.5);
+        scatter(4, buildHay, 0.75, true, 5, 11);
+        scatter(4, buildCrate, 0.62, true, 5, 11);
+        scatter(5, buildRock, 0.55, true, 5, 11.5);
+        scatter(9, buildBush, 0.3, null, 5, 12.5);
+
+        // Surrounding pine forest (instanced)
+        const N = 150;
+        const trunks = new THREE.InstancedMesh(GEO.cyl, mat(0x33261b), N);
+        const lower = new THREE.InstancedMesh(GEO.cone, mat(0x1f4a30), N);
+        const upper = new THREE.InstancedMesh(GEO.cone, mat(0x28573a), N);
+        const d = new THREE.Object3D();
+        for (let i = 0; i < N; i++) {
+            const a = rand(0, TAU), dist = 14.2 + Math.pow(Math.random(), 1.6) * 16;
+            const x = Math.cos(a) * dist, z = Math.sin(a) * dist;
+            // Keep the trees nearest the camera short so they don't hide the clearing.
+            const h = rand(4.5, 8) * (z > 9 ? 0.5 : 1);
+            d.rotation.set(0, rand(0, TAU), 0);
+            d.position.set(x, h * 0.15, z); d.scale.set(0.45, h * 0.3, 0.45); d.updateMatrix(); trunks.setMatrixAt(i, d.matrix);
+            d.position.set(x, h * 0.5, z); d.scale.set(h * 0.5, h * 0.62, h * 0.5); d.updateMatrix(); lower.setMatrixAt(i, d.matrix);
+            d.position.set(x, h * 0.8, z); d.scale.set(h * 0.34, h * 0.48, h * 0.34); d.updateMatrix(); upper.setMatrixAt(i, d.matrix);
+        }
+        for (const m of [trunks, lower, upper]) { m.castShadow = true; scene.add(m); }
+
+        // Fireflies
+        const count = 46, pos = new Float32Array(count * 3);
+        this.fireflySeeds = [];
+        for (let i = 0; i < count; i++) {
+            const a = rand(0, TAU), dist = rand(3, 15);
+            this.fireflySeeds.push({ x: Math.cos(a) * dist, z: Math.sin(a) * dist, y: rand(0.5, 2.6), p: rand(0, TAU), s: rand(0.3, 0.9) });
+        }
+        const ffGeo = new THREE.BufferGeometry();
+        ffGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+        const dotCanvas = document.createElement('canvas');
+        dotCanvas.width = dotCanvas.height = 32;
+        const dc = dotCanvas.getContext('2d'), dg = dc.createRadialGradient(16, 16, 0, 16, 16, 16);
+        dg.addColorStop(0, 'rgba(255,255,255,1)');
+        dg.addColorStop(0.35, 'rgba(255,255,255,0.5)');
+        dg.addColorStop(1, 'rgba(255,255,255,0)');
+        dc.fillStyle = dg;
+        dc.fillRect(0, 0, 32, 32);
+        this.fireflies = new THREE.Points(ffGeo, new THREE.PointsMaterial({
+            map: new THREE.CanvasTexture(dotCanvas), color: 0xc8f060, size: 0.2, transparent: true, opacity: 0.9, blending: THREE.AdditiveBlending, depthWrite: false
+        }));
+        scene.add(this.fireflies);
+
+        // Sky, only visible in first person
+        const starPos = new Float32Array(500 * 3);
+        for (let i = 0; i < 500; i++) {
+            const a = rand(0, TAU), e = Math.asin(rand(0.08, 1));
+            starPos[i * 3] = Math.cos(a) * Math.cos(e) * 95;
+            starPos[i * 3 + 1] = Math.sin(e) * 95;
+            starPos[i * 3 + 2] = Math.sin(a) * Math.cos(e) * 95;
+        }
+        const starGeo = new THREE.BufferGeometry();
+        starGeo.setAttribute('position', new THREE.BufferAttribute(starPos, 3));
+        scene.add(new THREE.Points(starGeo, new THREE.PointsMaterial({ color: 0xdfe6ff, size: 1.6, sizeAttenuation: false, fog: false, transparent: true, opacity: 0.85 })));
+        const moonBall = new THREE.Mesh(GEO.sphere, glow(0xe6ecff));
+        moonBall.position.set(-14, 22, 8).normalize().multiplyScalar(92);
+        moonBall.scale.setScalar(9);
+        scene.add(moonBall);
+
+        // First-person shotgun, attached to the camera
+        scene.add(this.camera);
+        const vm = new THREE.Group();
+        const steel = mat(0x30353c, { roughness: 0.45, metalness: 0.7 }), wood = mat(0x6b4226);
+        for (const x of [-0.02, 0.02]) part(GEO.cyl, steel, vm, x, 0, -0.55, 0.036, 0.6, 0.036).rotation.x = Math.PI / 2;
+        part(GEO.box, steel, vm, 0, -0.012, -0.2, 0.08, 0.065, 0.16);
+        part(GEO.box, wood, vm, 0, -0.04, -0.5, 0.075, 0.04, 0.24);
+        part(GEO.box, wood, vm, 0, -0.05, -0.06, 0.06, 0.09, 0.16).rotation.x = -0.25;
+        part(GEO.sphere, mat(0xe8b48a), vm, -0.01, -0.065, -0.5, 0.085, 0.06, 0.11);
+        part(GEO.limb, mat(0xb3402f), vm, -0.03, -0.08, -0.48, 0.065, 0.45, 0.065).rotation.set(0.5, 0, -1.0);
+        vm.traverse(o => { o.castShadow = false; });
+        vm.visible = false;
+        this.camera.add(vm);
+        this.viewModel = vm;
+
+        // Aim reticle
+        this.reticle = new THREE.Mesh(
+            new THREE.RingGeometry(0.3, 0.38, 28),
+            new THREE.MeshBasicMaterial({ color: 0xffe9a8, transparent: true, opacity: 0.75, depthTest: false, fog: false })
+        );
+        this.reticle.rotation.x = -Math.PI / 2;
+        this.reticle.renderOrder = 5;
+        this.reticle.visible = false;
+        scene.add(this.reticle);
+
+        this.pelletGeo = new THREE.BoxGeometry(0.05, 0.05, 0.9);
+        this.particleMats = {
+            blood: mat(0x8f1d1d), dust: mat(0x8d7c5c), spark: glow(0xffd27a), ember: glow(0xff8a3c), smoke: mat(0x555555)
+        };
+    }
+
+    makeGroundTexture() {
+        const S = 1024, c = document.createElement('canvas');
+        c.width = c.height = S;
+        const g = c.getContext('2d');
+        g.fillStyle = '#2f5230';
+        g.fillRect(0, 0, S, S);
+        const blot = (n, colors, rMin, rMax, alpha, area) => {
+            for (let i = 0; i < n; i++) {
+                const a = rand(0, TAU), d = Math.sqrt(Math.random()) * area;
+                g.globalAlpha = alpha;
+                g.fillStyle = pick(colors);
+                g.beginPath();
+                g.ellipse(S / 2 + Math.cos(a) * d, S / 2 + Math.sin(a) * d, rand(rMin, rMax), rand(rMin, rMax), rand(0, 3), 0, TAU);
+                g.fill();
+            }
+        };
+        blot(900, ['#28482a', '#37603a', '#3f6b3c', '#254226'], 6, 30, 0.35, S * 0.7);
+        blot(160, ['#5b4a31', '#4f432c'], 4, 16, 0.3, S * 0.2);
+        // Trampled dirt around the fire
+        const px = S / 90;
+        const grad = g.createRadialGradient(S / 2, S / 2, px * 0.5, S / 2, S / 2, px * 5.2);
+        grad.addColorStop(0, 'rgba(94,72,46,0.95)');
+        grad.addColorStop(0.6, 'rgba(86,70,44,0.6)');
+        grad.addColorStop(1, 'rgba(86,70,44,0)');
+        g.globalAlpha = 1;
+        g.fillStyle = grad;
+        g.fillRect(0, 0, S, S);
+        blot(5000, ['#4c7a45', '#20391f', '#5a8a4c'], 0.6, 1.6, 0.5, S * 0.7);
+        const tex = new THREE.CanvasTexture(c);
+        tex.encoding = THREE.sRGBEncoding;
+        tex.anisotropy = 8;
+        return tex;
+    }
+
+    buildHud() {
+        const kids = this.$('kids'), shells = this.$('shells');
+        this.kidIcons = []; this.shellIcons = [];
+        for (let i = 0; i < 5; i++) {
+            const s = document.createElement('span');
+            s.textContent = '🧒';
+            kids.appendChild(s);
+            this.kidIcons.push(s);
+        }
+        for (let i = 0; i < MAG_SIZE; i++) {
+            const s = document.createElement('div');
+            s.className = 'shell';
+            shells.appendChild(s);
+            this.shellIcons.push(s);
+        }
+        this.$('startBtn').addEventListener('click', () => this.start('top'));
+        this.$('startFpsBtn').addEventListener('click', () => this.start('fps'));
+        this.$('restartBtn').addEventListener('click', () => this.start(this.mode));
+        this.$('menuBtn').addEventListener('click', () => this.toMenu());
+        this.$('pauseScreen').addEventListener('click', () => this.togglePause());
+        this.mapCtx = this.$('minimap').getContext('2d');
+    }
+
+    bindInput() {
+        window.addEventListener('keydown', e => {
+            if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) e.preventDefault();
+            if (e.repeat) return;
+            this.keys[e.code] = true;
+            if (e.code === 'KeyR') this.reload();
+            if (e.code === 'KeyP' || e.code === 'Escape') this.togglePause();
+            if (e.code === 'KeyM') this.sound.muted = !this.sound.muted;
+            if (e.code === 'Enter' && (this.state === 'menu' || this.state === 'over')) this.start(this.mode);
+        });
+        window.addEventListener('keyup', e => { this.keys[e.code] = false; });
+        window.addEventListener('blur', () => { this.keys = {}; this.firing = false; });
+        window.addEventListener('mousemove', e => {
+            this.mouse.set(e.clientX / window.innerWidth * 2 - 1, -(e.clientY / window.innerHeight) * 2 + 1);
+            if (this.fpsView && this.state === 'playing' && this.player.stun <= 0) {
+                this.player.rot -= (e.movementX || 0) * 0.0023;
+                this.pitch = clamp(this.pitch - (e.movementY || 0) * 0.0023, -1.15, 1.15);
+            }
+        });
+        document.addEventListener('pointerlockchange', () => {
+            // Esc releases the mouse in first person: treat that as pause.
+            if (!document.pointerLockElement && this.fpsView && this.state === 'playing') this.togglePause();
+        });
+        const el = this.$('gameContainer');
+        el.addEventListener('mousedown', e => {
+            if (e.button !== 0) return;
+            if (this.fpsView && this.state === 'playing' && !document.pointerLockElement) this.lockPointer();
+            this.firing = true;
+        });
+        window.addEventListener('mouseup', () => { this.firing = false; });
+        el.addEventListener('contextmenu', e => e.preventDefault());
+    }
+
+    // ------------------------------------------------------------ flow
+    reset() {
+        for (const h of this.hogs) this.scene.remove(h.mesh);
+        for (const c of this.corpses) this.scene.remove(c.mesh);
+        for (const k of this.kids) this.scene.remove(k.mesh);
+        for (const p of this.pellets) this.scene.remove(p.mesh);
+        for (const p of this.pickups) this.scene.remove(p.mesh);
+        for (const p of this.particles) this.scene.remove(p.mesh);
+        this.hogs = []; this.corpses = []; this.kids = []; this.pellets = []; this.pickups = []; this.particles = []; this.queue = [];
+
+        for (let i = 0; i < 5; i++) {
+            const a = i / 5 * TAU + 0.6;
+            const kid = {
+                i, mesh: buildKid(i), hx: Math.cos(a) * 2.4, hz: Math.sin(a) * 2.4,
+                state: 'idle', gone: false, hp: KID_HP, hurt: 0, rot: 0, safe: 0, phase: rand(0, TAU), moving: 0, scared: 0, helpT: 0
+            };
+            kid.x = kid.hx; kid.z = kid.hz;
+            kid.rot = Math.atan2(-kid.x, -kid.z);
+            this.scene.add(kid.mesh);
+            this.kids.push(kid);
+        }
+        Object.assign(this.player, {
+            x: 0, z: 3.6, rot: Math.PI, kx: 0, kz: 0, stun: 0, cooldown: 0, shells: MAG_SIZE,
+            reloading: 0, rapid: 0, walk: 0, recoil: 0, moving: false
+        });
+        this.score = 0; this.combo = 0; this.comboT = 0;
+        this.wave = 0; this.intermission = 1.6; this.spawnT = 0; this.gruntT = 3;
+        this.syncMeshes(0);
+        this.updateHud();
+    }
+
+    start(mode) {
+        this.sound.unlock();
+        this.mode = mode === 'fps' ? 'fps' : 'top';
+        this.hard = this.$('hardToggle').checked;
+        this.reset();
+        this.state = 'playing';
+        this.pitch = -0.05;
+        this.$('startScreen').classList.add('hidden');
+        this.$('gameOverScreen').classList.add('hidden');
+        this.$('hud').style.display = 'block';
+        this.applyView(this.mode === 'fps');
+        if (this.fpsView) this.lockPointer();
+    }
+
+    toMenu() {
+        this.reset();
+        this.state = 'menu';
+        this.$('gameOverScreen').classList.add('hidden');
+        this.$('startScreen').classList.remove('hidden');
+        this.$('hud').style.display = 'none';
+        this.applyView(false);
+    }
+
+    // Switch everything that differs between the top-down and first-person views.
+    applyView(fps) {
+        this.fpsView = fps;
+        this.player.mesh.visible = !fps;
+        this.viewModel.visible = fps;
+        this.reticle.visible = !fps && this.state === 'playing';
+        this.$('crosshair').style.display = fps ? 'block' : 'none';
+        this.$('minimap').style.display = fps ? 'block' : 'none';
+        document.body.classList.toggle('fps', fps);
+        this.camera.fov = fps ? 72 : 46;
+        this.camera.near = fps ? 0.06 : 0.5;
+        this.camera.updateProjectionMatrix();
+    }
+
+    lockPointer() {
+        const el = this.renderer.domElement;
+        if (!el.requestPointerLock) return;
+        try {
+            const r = el.requestPointerLock();
+            if (r && r.catch) r.catch(() => {});
+        } catch (e) { /* the browser refused; mouse look still works until the cursor hits the edge */ }
+    }
+
+    bestKey() { return (this.mode === 'fps' ? 'hogInvadersBestFps' : 'hogInvadersBest') + (this.hard ? 'Hard' : ''); }
+
+    togglePause() {
+        if (this.state === 'playing') this.state = 'paused';
+        else if (this.state === 'paused') this.state = 'playing';
+        else return;
+        this.firing = false;
+        this.$('pauseScreen').classList.toggle('hidden', this.state !== 'paused');
+        if (this.fpsView) {
+            if (this.state === 'playing') this.lockPointer();
+            else if (document.pointerLockElement) document.exitPointerLock();
+        }
+    }
+
+    gameOver() {
+        this.state = 'over';
+        this.firing = false;
+        this.reticle.visible = false;
+        if (document.pointerLockElement) document.exitPointerLock();
+        let best = 0;
+        try { best = +localStorage.getItem(this.bestKey()) || 0; } catch (e) { /* storage unavailable */ }
+        const isBest = this.score > best;
+        if (isBest) {
+            best = this.score;
+            try { localStorage.setItem(this.bestKey(), best); } catch (e) { /* storage unavailable */ }
+        }
+        this.best = best;
+        this.$('finalScore').textContent = this.score;
+        this.$('finalWave').textContent = this.wave;
+        this.$('bestScore').textContent = this.best;
+        this.$('newBest').textContent = isBest && this.score > 0 ? 'NEW BEST!' : '';
+        this.$('banner').classList.remove('show');
+        setTimeout(() => { if (this.state === 'over') this.$('gameOverScreen').classList.remove('hidden'); }, 900);
+    }
+
+    nextWave() {
+        this.wave++;
+        const n = this.wave, q = [];
+        for (let i = 0; i < 5 + n * 2; i++) q.push('hog');
+        if (n >= 2) for (let i = 0; i < Math.floor(1 + (n - 1) * 1.5); i++) q.push('piglet');
+        if (n >= 3) for (let i = 0; i < Math.floor(n / 3) + (n >= 6 ? 1 : 0); i++) q.push('boar');
+        for (let i = q.length - 1; i > 0; i--) {
+            const j = Math.floor(Math.random() * (i + 1));
+            [q[i], q[j]] = [q[j], q[i]];
+        }
+        this.queue = q;
+        this.spawnT = 0.8;
+        const note = n === 2 ? 'Piglets are quick' : n === 3 ? 'Boars take a beating' : 'Here they come';
+        this.banner('Wave ' + n, note);
+    }
+
+    banner(title, sub) {
+        const b = this.$('banner');
+        b.innerHTML = '';
+        b.appendChild(document.createTextNode(title));
+        if (sub) {
+            const s = document.createElement('small');
+            s.textContent = sub;
+            b.appendChild(s);
+        }
+        b.classList.add('show');
+        clearTimeout(this.bannerTimer);
+        this.bannerTimer = setTimeout(() => b.classList.remove('show'), 2200);
+    }
+
+    floatText(text, x, y, z, cls) {
+        const v = new THREE.Vector3(x, y, z);
+        if (this.fpsView) {
+            const p = this.player;
+            if (Math.hypot(x - p.x, z - p.z) < 1.3) {
+                // Text about the player themselves: show it just above the crosshair.
+                v.set(0, 0.25, 0);
+            } else {
+                if (v.clone().applyMatrix4(this.camera.matrixWorldInverse).z > 0) return; // behind us
+                v.project(this.camera);
+            }
+        } else {
+            v.project(this.camera);
+        }
+        if (v.z > 1) return;
+        const el = document.createElement('div');
+        el.className = 'float ' + (cls || '');
+        el.textContent = text;
+        el.style.left = clamp((v.x + 1) / 2 * window.innerWidth, 40, window.innerWidth - 40) + 'px';
+        el.style.top = clamp((1 - v.y) / 2 * window.innerHeight, 70, window.innerHeight - 40) + 'px';
+        document.body.appendChild(el);
+        el.addEventListener('animationend', () => el.remove());
+    }
+
+    // ------------------------------------------------------------ spawning
+    spawnHog(type) {
+        const cfg = HOG_TYPES[type];
+        const a = rand(0, TAU);
+        const speedUp = 1 + Math.min(this.wave - 1, 12) * 0.035;
+        const h = {
+            type, cfg, mesh: buildHog(type),
+            x: Math.cos(a) * SPAWN_R, z: Math.sin(a) * SPAWN_R,
+            r: 0.5 * cfg.scale, hp: cfg.hp, speed: cfg.speed * speedUp * rand(0.9, 1.1),
+            kx: 0, kz: 0, stagger: 0, punch: 0, hitCd: 0, retarget: 0, target: null, carrying: null,
+            phase: rand(0, TAU), zigF: rand(1.5, 3), side: Math.random() < 0.5 ? -1 : 1
+        };
+        h.rot = Math.atan2(-h.x, -h.z);
+        this.hogs.push(h);
+        this.scene.add(h.mesh);
+    }
+
+    spawnPickup(type, x, z) {
+        const g = new THREE.Group();
+        if (type === 'rapid') {
+            part(GEO.box, mat(0xd8372c), g, 0, 0, 0, 0.6, 0.4, 0.42);
+            for (let i = 0; i < 3; i++) part(GEO.cyl, mat(0xd9b24a, { metalness: 0.6, roughness: 0.4 }), g, -0.18 + i * 0.18, 0.26, 0, 0.13, 0.14, 0.13);
+        } else {
+            for (let i = 0; i < 3; i++) part(GEO.cyl, mat(0xc62f2f), g, -0.16 + i * 0.16, 0, 0, 0.15, 0.62, 0.15);
+            part(GEO.box, mat(0x2a2a2a), g, 0, 0, 0, 0.52, 0.1, 0.18);
+            part(GEO.sphere, glow(0xffe07a), g, 0, 0.42, 0, 0.12);
+        }
+        const ring = new THREE.Mesh(new THREE.RingGeometry(0.55, 0.68, 24), glow(type === 'rapid' ? 0xffb347 : 0xff5a4a, { transparent: true, opacity: 0.7 }));
+        ring.rotation.x = -Math.PI / 2;
+        ring.position.y = -0.82;
+        g.add(ring);
+        g.position.set(x, 0.9, z);
+        this.scene.add(g);
+        this.pickups.push({ type, x, z, t: 0, mesh: g });
+    }
+
+    burst(x, y, z, n, kind, speed, life, size, dirX, dirZ) {
+        if (this.particles.length > 320) return;
+        for (let i = 0; i < n; i++) {
+            const m = new THREE.Mesh(GEO.box, this.particleMats[kind]);
+            const s = size * rand(0.6, 1.3);
+            m.scale.setScalar(s);
+            m.position.set(x, y, z);
+            m.rotation.set(rand(0, 3), rand(0, 3), rand(0, 3));
+            this.scene.add(m);
+            const a = rand(0, TAU), v = rand(0.3, 1) * speed;
+            this.particles.push({
+                mesh: m, s, life: life * rand(0.6, 1.2), t: 0,
+                vx: Math.cos(a) * v + (dirX || 0) * speed, vz: Math.sin(a) * v + (dirZ || 0) * speed,
+                vy: kind === 'ember' || kind === 'smoke' ? rand(1, 2.4) : rand(1.5, 4.5) * (speed / 4),
+                g: kind === 'ember' || kind === 'smoke' ? 0.6 : -13
+            });
+        }
+    }
+
+    // ------------------------------------------------------------ player
+    reload() {
+        const p = this.player;
+        if (this.state !== 'playing' || p.reloading > 0 || p.shells === MAG_SIZE) return;
+        p.reloading = 1.25;
+        this.sound.click();
+    }
+
+    shoot() {
+        const p = this.player;
+        const rapid = p.rapid > 0;
+        if (!rapid && p.shells <= 0) { this.reload(); return; }
+        if (!rapid) p.shells--;
+        p.cooldown = rapid ? 0.17 : 0.46;
+        p.recoil = 1;
+        this.shake = Math.max(this.shake, 0.22);
+        const fx = Math.sin(p.rot), fz = Math.cos(p.rot);
+        const mx = p.x + fx * 1.15, mz = p.z + fz * 1.15;
+        this.flash.color.setHex(0xffd27a);
+        this.flash.position.set(mx, 1.2, mz);
+        this.flash.intensity = 7;
+        this.flash.distance = 14;
+        this.burst(mx, 1.1, mz, 5, 'spark', 5, 0.18, 0.09, fx, fz);
+        this.burst(mx, 1.1, mz, 2, 'smoke', 0.6, 0.6, 0.16);
+        for (let i = 0; i < 7; i++) {
+            const a = p.rot + (i - 3) * 0.05 + rand(-0.03, 0.03);
+            const mesh = new THREE.Mesh(this.pelletGeo, this.particleMats.spark);
+            mesh.rotation.y = a;
+            this.scene.add(mesh);
+            this.pellets.push({ x: p.x + fx * 0.3, z: p.z + fz * 0.3, y: this.fpsView ? 1.3 : 1.0, dx: Math.sin(a), dz: Math.cos(a), left: 13, speed: rand(42, 50), mesh });
+        }
+        this.sound.shot();
+        if (!rapid && p.shells === 0) p.reloading = 1.25 + p.cooldown;
+        else if (!rapid) setTimeout(() => this.sound.pump(), 160);
+    }
+
+    updatePlayer(dt) {
+        const p = this.player, k = this.keys;
+        let ix = (k.KeyD || k.ArrowRight ? 1 : 0) - (k.KeyA || k.ArrowLeft ? 1 : 0);
+        let iz = (k.KeyS || k.ArrowDown ? 1 : 0) - (k.KeyW || k.ArrowUp ? 1 : 0);
+        const len = Math.hypot(ix, iz);
+        p.stun = Math.max(0, p.stun - dt);
+        p.moving = len > 0 && p.stun <= 0;
+        if (p.moving) {
+            if (this.fpsView) {
+                // Move relative to where we are looking: W forward, D strafe right.
+                const fx = Math.sin(p.rot), fz = Math.cos(p.rot);
+                const wx = -fz * ix - fx * iz, wz = fx * ix - fz * iz;
+                ix = wx; iz = wz;
+            }
+            const speed = (p.reloading > 0 ? 5.2 : 6.2) * (this.fpsView ? 0.9 : 1);
+            p.x += ix / len * speed * dt;
+            p.z += iz / len * speed * dt;
+            p.walk += dt * 13;
+        }
+        p.x += p.kx * dt; p.z += p.kz * dt;
+        const decay = Math.exp(-6 * dt);
+        p.kx *= decay; p.kz *= decay;
+        const d = Math.hypot(p.x, p.z);
+        if (d > ARENA_R) { p.x *= ARENA_R / d; p.z *= ARENA_R / d; }
+        this.pushOut(p, 0.42);
+
+        const want = Math.atan2(this.aim.x - p.x, this.aim.z - p.z);
+        if (p.stun <= 0 && !this.fpsView) p.rot = angleLerp(p.rot, want, Math.min(1, dt * 22));
+
+        p.cooldown = Math.max(0, p.cooldown - dt);
+        p.recoil = Math.max(0, p.recoil - dt * 6);
+        if (p.rapid > 0) {
+            p.rapid = Math.max(0, p.rapid - dt);
+            if (p.rapid === 0) this.floatText('Rapid fire over', p.x, 2.2, p.z);
+        }
+        if (p.reloading > 0) {
+            p.reloading -= dt;
+            if (p.reloading <= 0) { p.reloading = 0; p.shells = MAG_SIZE; this.sound.pump(); }
+        }
+        if ((this.firing || k.Space) && p.cooldown <= 0 && p.stun <= 0 && (p.reloading <= 0 || p.rapid > 0)) this.shoot();
+    }
+
+    pushOut(e, radius, slide) {
+        for (const o of this.obstacles) {
+            const dx = e.x - o.x, dz = e.z - o.z, min = o.r + radius;
+            const d2 = dx * dx + dz * dz;
+            if (d2 < min * min) {
+                const d = Math.sqrt(d2) || 0.001;
+                e.x = o.x + dx / d * min;
+                e.z = o.z + dz / d * min;
+                if (slide) {
+                    // Walk around the obstacle, on whichever side the hog is already heading.
+                    const tx = -dz / d, tz = dx / d;
+                    const dot = tx * Math.sin(e.rot) + tz * Math.cos(e.rot);
+                    if (Math.abs(dot) > 0.35) e.side = dot > 0 ? 1 : -1;
+                    e.x += tx * e.side * slide;
+                    e.z += tz * e.side * slide;
                 }
             }
-            
-            // Check distance from other obstacles
-            if (!tooClose) {
-                for (const otherObstacle of this.obstacles) {
-                    const distance = Math.sqrt(
-                        (x - otherObstacle.position.x) ** 2 + 
-                        (y - otherObstacle.position.y) ** 2 + 
-                        (z - otherObstacle.position.z) ** 2
-                    );
-                    if (distance < 2.5) {
-                        tooClose = true;
+        }
+    }
+
+    // ------------------------------------------------------------ pellets
+    updatePellets(dt) {
+        for (let i = this.pellets.length - 1; i >= 0; i--) {
+            const b = this.pellets[i];
+            const step = Math.min(b.speed * dt, b.left);
+            const x1 = b.x + b.dx * step, z1 = b.z + b.dz * step;
+            let bestT = 2, hitHog = null, hitWall = false, hitKid = null;
+            for (const h of this.hogs) {
+                const t = segHit(b.x, b.z, x1, z1, h.x, h.z, h.r + 0.12);
+                if (t >= 0 && t < bestT) { bestT = t; hitHog = h; }
+            }
+            for (const o of this.obstacles) {
+                if (!o.bullets) continue;
+                const t = segHit(b.x, b.z, x1, z1, o.x, o.z, o.r * 0.9);
+                if (t >= 0 && t < bestT) { bestT = t; hitHog = null; hitWall = true; }
+            }
+            // Hard mode friendly fire: kids on foot can be hit too.
+            for (const k of this.kids) {
+                if (!this.hard || k.gone || k.state === 'carried') continue;
+                const t = segHit(b.x, b.z, x1, z1, k.x, k.z, 0.32);
+                if (t >= 0 && t < bestT) { bestT = t; hitHog = null; hitWall = false; hitKid = k; }
+            }
+            if (bestT <= 1) {
+                const hx = b.x + (x1 - b.x) * bestT, hz = b.z + (z1 - b.z) * bestT;
+                if (hitKid) this.damageKid(hitKid, hx, hz);
+                else if (this.hard && hitHog && hitHog.carrying && Math.random() < 0.12) this.damageKid(hitHog.carrying, hx, hz);
+                else if (hitHog) this.damageHog(hitHog, 1, b.dx, b.dz);
+                else if (hitWall) this.burst(hx, 0.9, hz, 2, 'spark', 2.5, 0.2, 0.07);
+                this.scene.remove(b.mesh);
+                this.pellets.splice(i, 1);
+                continue;
+            }
+            b.x = x1; b.z = z1; b.left -= step;
+            b.mesh.position.set(b.x, b.y, b.z);
+            if (b.left <= 0) {
+                this.scene.remove(b.mesh);
+                this.pellets.splice(i, 1);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ hogs
+    damageHog(h, dmg, dx, dz) {
+        if (h.hp <= 0) return;
+        h.hp -= dmg;
+        const push = 1.6 / h.cfg.scale;
+        h.kx += dx * push; h.kz += dz * push;
+        h.stagger = 0.18;
+        h.punch = 1;
+        this.burst(h.x, 0.7 * h.cfg.scale, h.z, 2, 'blood', 3, 0.5, 0.1, dx * 0.6, dz * 0.6);
+        if (h.hp <= 0) this.killHog(h, dx, dz);
+    }
+
+    killHog(h, dx, dz) {
+        const i = this.hogs.indexOf(h);
+        if (i < 0) return;
+        this.hogs.splice(i, 1);
+        if (h.carrying) {
+            const kid = h.carrying;
+            kid.state = 'return';
+            kid.safe = 1.4;
+            kid.x = h.x; kid.z = h.z;
+            h.carrying = null;
+            this.score += 25;
+            this.floatText('RESCUED! +25', h.x, 2.4, h.z, 'good');
+            this.sound.rescue();
+        }
+        this.combo++;
+        this.comboT = 2.6;
+        const mult = this.multiplier();
+        const pts = h.cfg.score * mult;
+        this.score += pts;
+        this.floatText('+' + pts, h.x, 1.6 * h.cfg.scale, h.z, mult > 1 ? 'big' : '');
+        this.burst(h.x, 0.6, h.z, 9, 'blood', 4, 0.7, 0.13, dx * 0.5, dz * 0.5);
+        this.burst(h.x, 0.2, h.z, 5, 'dust', 2.5, 0.6, 0.16);
+        this.corpses.push({ mesh: h.mesh, t: 0, vx: dx * 4, vz: dz * 4, scale: h.cfg.scale, spin: rand(-1, 1) });
+        this.sound.squeal(h.type === 'boar');
+        if (h.type === 'boar') this.shake = Math.max(this.shake, 0.3);
+        if (Math.random() < h.cfg.drop && this.pickups.length < 3 && Math.hypot(h.x, h.z) < ARENA_R) {
+            this.spawnPickup(Math.random() < 0.6 ? 'rapid' : 'dynamite', h.x, h.z);
+        }
+    }
+
+    multiplier() { return Math.min(1 + Math.floor(this.combo / 3), 8); }
+
+    pickTarget(h) {
+        const free = this.kids.filter(k => !k.gone && k.state !== 'carried');
+        if (!free.length) return null;
+        if (Math.random() < 0.3) return pick(free);
+        let best = null, bd = Infinity;
+        for (const k of free) {
+            const d = (k.x - h.x) ** 2 + (k.z - h.z) ** 2;
+            if (d < bd) { bd = d; best = k; }
+        }
+        return best;
+    }
+
+    updateHogs(dt) {
+        const p = this.player;
+        for (let i = this.hogs.length - 1; i >= 0; i--) {
+            const h = this.hogs[i];
+            h.retarget -= dt;
+            h.hitCd -= dt;
+            h.stagger = Math.max(0, h.stagger - dt);
+            h.punch = Math.max(0, h.punch - dt * 7);
+
+            let tx, tz;
+            if (h.carrying) {
+                const d = Math.hypot(h.x, h.z) || 1;
+                tx = h.x / d * 40; tz = h.z / d * 40;
+            } else {
+                if (h.retarget <= 0 || !h.target || h.target.gone || h.target.state === 'carried') {
+                    h.target = this.pickTarget(h);
+                    h.retarget = rand(0.8, 1.8);
+                }
+                tx = h.target ? h.target.x : p.x;
+                tz = h.target ? h.target.z : p.z;
+            }
+            const zig = h.carrying ? 0 : Math.sin(this.time * h.zigF + h.phase) * h.cfg.zig;
+            h.rot = angleLerp(h.rot, Math.atan2(tx - h.x, tz - h.z) + zig, Math.min(1, h.cfg.turn * dt));
+            let speed = h.carrying ? Math.min(h.speed * 0.7, 1.7) : h.speed;
+            if (h.stagger > 0) speed *= 0.25;
+            h.x += (Math.sin(h.rot) * speed + h.kx) * dt;
+            h.z += (Math.cos(h.rot) * speed + h.kz) * dt;
+            const decay = Math.exp(-7 * dt);
+            h.kx *= decay; h.kz *= decay;
+            h.moveSpeed = speed;
+
+            // Keep hogs from stacking on each other
+            for (let j = 0; j < i; j++) {
+                const o = this.hogs[j];
+                const dx = h.x - o.x, dz = h.z - o.z, min = (h.r + o.r) * 0.95;
+                const d2 = dx * dx + dz * dz;
+                if (d2 < min * min && d2 > 1e-6) {
+                    const d = Math.sqrt(d2), push = (min - d) / 2;
+                    h.x += dx / d * push; h.z += dz / d * push;
+                    o.x -= dx / d * push; o.z -= dz / d * push;
+                }
+            }
+            this.pushOut(h, h.r * 0.8, speed * dt);
+
+            if (h.carrying) {
+                if (Math.hypot(h.x, h.z) > ESCAPE_R) {
+                    this.loseKid(h.carrying);
+                    this.scene.remove(h.mesh);
+                    this.hogs.splice(i, 1);
+                    continue;
+                }
+            } else {
+                // Grab a kid
+                for (const k of this.kids) {
+                    if (k.gone || k.state === 'carried' || k.safe > 0) continue;
+                    if (Math.hypot(k.x - h.x, k.z - h.z) < h.r + 0.35) {
+                        k.state = 'carried';
+                        k.helpT = 0;
+                        h.carrying = k;
+                        this.sound.grunt(0.6);
                         break;
                     }
                 }
-            }
-            
-            if (!tooClose) {
-                obstacle.position.set(x, y, z);
-                // Random rotation for variety
-                obstacle.rotation.y = Math.random() * Math.PI * 2;
-                placed = true;
-            }
-        }
-        
-        // If we couldn't place it randomly, place it in a safe fallback position
-        if (!placed) {
-            obstacle.position.set(
-                (Math.random() - 0.5) * 8,
-                2,
-                (Math.random() - 0.5) * 6
-            );
-        }
-    }
-    
-    createGroundGrid() {
-        const gridSize = 20;
-        const gridStep = 1;
-        const gridGeometry = new THREE.BufferGeometry();
-        const gridMaterial = new THREE.LineBasicMaterial({ 
-            color: 0xFFFFFF, 
-            opacity: 0.8, 
-            transparent: true 
-        });
-        
-        const points = [];
-        const halfSize = gridSize / 2;
-        
-        // Create horizontal lines
-        for (let i = -halfSize; i <= halfSize; i += gridStep) {
-            points.push(-halfSize, i, 0);
-            points.push(halfSize, i, 0);
-        }
-        
-        // Create vertical lines
-        for (let i = -halfSize; i <= halfSize; i += gridStep) {
-            points.push(i, -halfSize, 0);
-            points.push(i, halfSize, 0);
-        }
-        
-        gridGeometry.setAttribute('position', new THREE.Float32BufferAttribute(points, 3));
-        const grid = new THREE.LineSegments(gridGeometry, gridMaterial);
-        grid.position.z = -0.01; // Slightly below ground level
-        this.scene.add(grid);
-    }
-    
-    createHogs() {
-        // Create different types of hog groups
-        this.createHogSwarm();
-        this.createStraglerHogs();
-        this.createEliteHogs();
-    }
-    
-    createHogSwarm() {
-        // Main swarm - irregular formation
-        const swarmSize = 25;
-        const centerY = 4;
-        const spreadX = 8;
-        const spreadY = 3;
-        
-        for (let i = 0; i < swarmSize; i++) {
-            const hog = this.createHog();
-            
-            // Cluster around center with some randomness
-            const angle = (i / swarmSize) * Math.PI * 2 + Math.random() * 0.5;
-            const radius = 2 + Math.random() * 3;
-            
-            hog.position.x = Math.cos(angle) * radius + (Math.random() - 0.5) * 2;
-            hog.position.y = centerY + Math.sin(angle) * radius * 0.5 + (Math.random() - 0.5) * spreadY;
-            hog.position.z = (Math.random() - 0.5) * 2;
-            
-            hog.userData = {
-                originalX: hog.position.x,
-                originalY: hog.position.y,
-                movementType: 'swarm',
-                speed: 0.015 + Math.random() * 0.02,
-                direction: Math.random() > 0.5 ? 1 : -1,
-                animationOffset: Math.random() * Math.PI * 2,
-                walkPhase: Math.random() * Math.PI * 2,
-                wanderAngle: Math.random() * Math.PI * 2,
-                aggressiveness: Math.random(),
-                targetChild: null
-            };
-            
-            this.hogs.push(hog);
-            this.scene.add(hog);
-        }
-    }
-    
-    createStraglerHogs() {
-        // Individual hogs coming from different directions
-        const straglers = 12;
-        
-        for (let i = 0; i < straglers; i++) {
-            const hog = this.createHog();
-            
-            // Start from edges
-            const side = Math.floor(Math.random() * 3); // 0=left, 1=right, 2=top
-            switch(side) {
-                case 0: // Left side
-                    hog.position.x = -8 - Math.random() * 3;
-                    hog.position.y = 2 + Math.random() * 4;
-                    break;
-                case 1: // Right side
-                    hog.position.x = 8 + Math.random() * 3;
-                    hog.position.y = 2 + Math.random() * 4;
-                    break;
-                case 2: // Top
-                    hog.position.x = (Math.random() - 0.5) * 12;
-                    hog.position.y = 7 + Math.random() * 2;
-                    break;
-            }
-            hog.position.z = (Math.random() - 0.5) * 3;
-            
-            hog.userData = {
-                originalX: hog.position.x,
-                originalY: hog.position.y,
-                movementType: 'stragler',
-                speed: 0.01 + Math.random() * 0.015,
-                direction: Math.random() > 0.5 ? 1 : -1,
-                animationOffset: Math.random() * Math.PI * 2,
-                walkPhase: Math.random() * Math.PI * 2,
-                wanderAngle: Math.random() * Math.PI * 2,
-                aggressiveness: 0.3 + Math.random() * 0.7,
-                targetChild: null,
-                arrivalDelay: Math.random() * 5 // Stagger arrival times
-            };
-            
-            this.hogs.push(hog);
-            this.scene.add(hog);
-        }
-    }
-    
-    createEliteHogs() {
-        // Larger, faster, more aggressive hogs
-        const elites = 8;
-        
-        for (let i = 0; i < elites; i++) {
-            const hog = this.createHog();
-            
-            // Make them bigger and darker
-            hog.scale.multiplyScalar(1.3);
-            hog.children.forEach(child => {
-                if (child.material) {
-                    child.material = child.material.clone();
-                    child.material.color.multiplyScalar(0.7); // Darker
+                // Shove the farmer
+                const dx = p.x - h.x, dz = p.z - h.z, d = Math.hypot(dx, dz) || 0.001, min = h.r + 0.42;
+                if (d < min) {
+                    h.x -= dx / d * (min - d); h.z -= dz / d * (min - d);
+                    if (h.type === 'boar' && h.hitCd <= 0) {
+                        h.hitCd = 1.4;
+                        p.kx = dx / d * 13; p.kz = dz / d * 13;
+                        p.stun = 0.45;
+                        this.shake = Math.max(this.shake, 0.5);
+                        this.floatText('OOF!', p.x, 2.3, p.z, 'bad');
+                        this.sound.oof();
+                    }
                 }
-            });
-            
-            hog.position.x = (Math.random() - 0.5) * 10;
-            hog.position.y = 6 + Math.random() * 2;
-            hog.position.z = (Math.random() - 0.5) * 2;
-            
-            hog.userData = {
-                originalX: hog.position.x,
-                originalY: hog.position.y,
-                movementType: 'elite',
-                speed: 0.025 + Math.random() * 0.02,
-                direction: Math.random() > 0.5 ? 1 : -1,
-                animationOffset: Math.random() * Math.PI * 2,
-                walkPhase: Math.random() * Math.PI * 2,
-                wanderAngle: Math.random() * Math.PI * 2,
-                aggressiveness: 0.8 + Math.random() * 0.2,
-                targetChild: null,
-                isElite: true,
-                zigzagPhase: Math.random() * Math.PI * 2
-            };
-            
-            this.hogs.push(hog);
-            this.scene.add(hog);
-        }
-    }
-    
-    createHog() {
-        const group = new THREE.Group();
-        
-        // Main body - create rounded pig body using sphere
-        const bodyGeometry = new THREE.SphereGeometry(0.25, 12, 8);
-        const bodyMaterial = new THREE.MeshLambertMaterial({ color: 0xD2B48C });
-        const body = new THREE.Mesh(bodyGeometry, bodyMaterial);
-        body.scale.set(1.6, 0.8, 1); // Stretch to make pig-like proportions (length, height, width)
-        body.position.y = 0;
-        group.add(body);
-        
-        // Head - more elongated snout area
-        const headGeometry = new THREE.SphereGeometry(0.2, 12, 8);
-        const headMaterial = new THREE.MeshLambertMaterial({ color: 0xDEB887 });
-        const head = new THREE.Mesh(headGeometry, headMaterial);
-        head.position.set(0.45, 0.05, 0); // Position at front of cylindrical body
-        head.scale.set(1.3, 0.8, 0.9); // Elongated for snout
-        group.add(head);
-        
-        // Snout - more realistic pig snout
-        const snoutGeometry = new THREE.CylinderGeometry(0.12, 0.08, 0.15, 8);
-        const snoutMaterial = new THREE.MeshLambertMaterial({ color: 0xF4A460 });
-        const snout = new THREE.Mesh(snoutGeometry, snoutMaterial);
-        snout.position.set(0.6, -0.05, 0);
-        snout.rotation.z = Math.PI / 2; // Rotate to point forward
-        group.add(snout);
-        
-        // Nostrils
-        const nostrilGeometry = new THREE.SphereGeometry(0.02, 6, 6);
-        const nostrilMaterial = new THREE.MeshLambertMaterial({ color: 0x000000 });
-        
-        const leftNostril = new THREE.Mesh(nostrilGeometry, nostrilMaterial);
-        leftNostril.position.set(0.67, -0.05, -0.04);
-        group.add(leftNostril);
-        
-        const rightNostril = new THREE.Mesh(nostrilGeometry, nostrilMaterial);
-        rightNostril.position.set(0.67, -0.05, 0.04);
-        group.add(rightNostril);
-        
-        // Ears - more realistic pig ears
-        const earGeometry = new THREE.ConeGeometry(0.12, 0.25, 6);
-        const earMaterial = new THREE.MeshLambertMaterial({ color: 0xCD853F });
-        
-        const leftEar = new THREE.Mesh(earGeometry, earMaterial);
-        leftEar.position.set(0.35, 0.25, -0.18);
-        leftEar.rotation.set(0.3, -0.5, 0);
-        leftEar.scale.set(0.8, 1, 1.2);
-        group.add(leftEar);
-        
-        const rightEar = new THREE.Mesh(earGeometry, earMaterial);
-        rightEar.position.set(0.35, 0.25, 0.18);
-        rightEar.rotation.set(0.3, 0.5, 0);
-        rightEar.scale.set(0.8, 1, 1.2);
-        group.add(rightEar);
-        
-        // Eyes - more menacing
-        const eyeGeometry = new THREE.SphereGeometry(0.06, 8, 8);
-        const eyeMaterial = new THREE.MeshLambertMaterial({ color: 0xff4444 });
-        
-        const leftEye = new THREE.Mesh(eyeGeometry, eyeMaterial);
-        leftEye.position.set(0.5, 0.08, -0.12);
-        group.add(leftEye);
-        
-        const rightEye = new THREE.Mesh(eyeGeometry, eyeMaterial);
-        rightEye.position.set(0.5, 0.08, 0.12);
-        group.add(rightEye);
-        
-        // Eye pupils
-        const pupilGeometry = new THREE.SphereGeometry(0.03, 6, 6);
-        const pupilMaterial = new THREE.MeshLambertMaterial({ color: 0x000000 });
-        
-        const leftPupil = new THREE.Mesh(pupilGeometry, pupilMaterial);
-        leftPupil.position.set(0.55, 0.08, -0.12);
-        group.add(leftPupil);
-        
-        const rightPupil = new THREE.Mesh(pupilGeometry, pupilMaterial);
-        rightPupil.position.set(0.55, 0.08, 0.12);
-        group.add(rightPupil);
-        
-        // Legs
-        const legGeometry = new THREE.CylinderGeometry(0.05, 0.07, 0.2, 6);
-        const legMaterial = new THREE.MeshLambertMaterial({ color: 0xBC8F8F });
-        
-        const positions = [
-            [0.15, -0.4, -0.2],  // Front left
-            [0.15, -0.4, 0.2],   // Front right
-            [-0.15, -0.4, -0.2], // Back left
-            [-0.15, -0.4, 0.2]   // Back right
-        ];
-        
-        positions.forEach((pos, index) => {
-            const leg = new THREE.Mesh(legGeometry, legMaterial);
-            leg.position.set(pos[0], pos[1], pos[2]);
-            leg.userData = { legIndex: index }; // Mark which leg this is
-            group.add(leg);
-        });
-        
-        // Curly pig tail
-        const tailGroup = new THREE.Group();
-        tailGroup.userData = { isTail: true }; // Mark as tail group
-        
-        // Create curved tail using multiple segments
-        const tailSegments = 8;
-        const tailRadius = 0.08;
-        const tailHeight = 0.3;
-        
-        for (let i = 0; i < tailSegments; i++) {
-            const segmentGeometry = new THREE.SphereGeometry(0.02, 6, 6);
-            const segmentMaterial = new THREE.MeshLambertMaterial({ color: 0xD2B48C });
-            const segment = new THREE.Mesh(segmentGeometry, segmentMaterial);
-            
-            // Create spiral curve
-            const angle = (i / tailSegments) * Math.PI * 3; // 1.5 full turns
-            const spiralRadius = tailRadius * (1 - i / tailSegments * 0.3); // Taper toward tip
-            const height = (i / tailSegments) * tailHeight;
-            
-            segment.position.set(
-                Math.cos(angle) * spiralRadius,
-                height * 0.5,
-                Math.sin(angle) * spiralRadius
-            );
-            
-            // Scale down segments toward the tip
-            const scale = 1 - (i / tailSegments) * 0.5;
-            segment.scale.multiplyScalar(scale);
-            
-            tailGroup.add(segment);
-        }
-        
-        // Position the entire tail group at back of cylindrical body
-        tailGroup.position.set(-0.45, 0.1, 0);
-        tailGroup.rotation.set(-0.2, -Math.PI/2, 0.1); // Rotate for new body orientation
-        group.add(tailGroup);
-        
-        // Add some menacing tusks
-        const tuskGeometry = new THREE.ConeGeometry(0.02, 0.1, 4);
-        const tuskMaterial = new THREE.MeshLambertMaterial({ color: 0xFFFAF0 });
-        
-        const leftTusk = new THREE.Mesh(tuskGeometry, tuskMaterial);
-        leftTusk.position.set(0.65, -0.1, -0.08);
-        leftTusk.rotation.set(0.3, -0.2, 0);
-        group.add(leftTusk);
-        
-        const rightTusk = new THREE.Mesh(tuskGeometry, tuskMaterial);
-        rightTusk.position.set(0.65, -0.1, 0.08);
-        rightTusk.rotation.set(0.3, 0.2, 0);
-        group.add(rightTusk);
-        
-        return group;
-    }
-    
-    setupControls() {
-        this.keys = {};
-        
-        document.addEventListener('keydown', (event) => {
-            this.keys[event.code] = true;
-            
-            if (event.code === 'Space') {
-                event.preventDefault();
-                this.shoot();
-            }
-        });
-        
-        document.addEventListener('keyup', (event) => {
-            this.keys[event.code] = false;
-        });
-    }
-    
-    shoot() {
-        // Check for nearby hogs for melee attack
-        const meleeRange = 1.5;
-        let meleeTarget = null;
-        
-        for (const hog of this.hogs) {
-            const dx = this.player.position.x - hog.position.x;
-            const dy = this.player.position.y - hog.position.y;
-            const dz = this.player.position.z - hog.position.z;
-            const distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
-            
-            if (distance <= meleeRange) {
-                meleeTarget = hog;
-                break;
             }
         }
-        
-        if (meleeTarget) {
-            this.meleeAttack(meleeTarget);
+    }
+
+    // A pellet from the player hit a kid.
+    damageKid(kid, x, z) {
+        if (kid.gone) return;
+        kid.hp--;
+        kid.hurt = 1;
+        this.combo = 0;
+        this.burst(x, 0.9, z, 4, 'blood', 3, 0.5, 0.1);
+        this.sound.oof();
+        if (kid.hp > 0) {
+            this.floatText('OUCH!', kid.x, 2.2, kid.z, 'bad');
+            return;
+        }
+        const carrier = this.hogs.find(h => h.carrying === kid);
+        if (carrier) carrier.carrying = null;
+        this.burst(kid.x, 0.8, kid.z, 12, 'blood', 4, 0.8, 0.13);
+        this.loseKid(kid, 'You shot a kid!');
+    }
+
+    loseKid(kid, message) {
+        kid.gone = true;
+        kid.state = 'gone';
+        this.scene.remove(kid.mesh);
+        this.sound.lost();
+        this.combo = 0;
+        const dmg = this.$('damage');
+        dmg.classList.add('on');
+        setTimeout(() => dmg.classList.remove('on'), 80);
+        if (this.kids.every(k => k.gone)) this.gameOver();
+        else this.banner(message || 'A kid was taken!');
+    }
+
+    // ------------------------------------------------------------ kids
+    updateKids(dt) {
+        for (const k of this.kids) {
+            if (k.gone) continue;
+            k.safe = Math.max(0, k.safe - dt);
+            k.hurt = Math.max(0, k.hurt - dt * 4);
+            if (k.state === 'carried') {
+                k.helpT -= dt;
+                if (k.helpT <= 0) {
+                    k.helpT = 1.1;
+                    const h = this.hogs.find(o => o.carrying === k);
+                    if (h) this.floatText('HELP!', h.x, 2.6, h.z, 'bad');
+                }
+                continue;
+            }
+            let threat = null, td = 4.5;
+            for (const h of this.hogs) {
+                if (h.carrying) continue;
+                const d = Math.hypot(h.x - k.x, h.z - k.z);
+                if (d < td) { td = d; threat = h; }
+            }
+            let mx = 0, mz = 0, speed = 0;
+            if (k.state === 'return') {
+                mx = k.hx - k.x; mz = k.hz - k.z; speed = 3.6;
+                if (Math.hypot(mx, mz) < 0.4) k.state = 'idle';
+            } else if (threat) {
+                mx = k.x - threat.x; mz = k.z - threat.z; speed = 1.6;
+            } else {
+                mx = k.hx - k.x; mz = k.hz - k.z;
+                speed = Math.hypot(mx, mz) > 0.25 ? 1.5 : 0;
+            }
+            k.scared = threat ? 1 : Math.max(0, k.scared - dt * 2);
+            const len = Math.hypot(mx, mz);
+            k.moving = speed > 0 && len > 0.01 ? 1 : 0;
+            if (k.moving) {
+                k.x += mx / len * speed * dt;
+                k.z += mz / len * speed * dt;
+                k.rot = angleLerp(k.rot, Math.atan2(mx, mz), Math.min(1, dt * 10));
+                k.phase += dt * speed * 5;
+            } else {
+                k.rot = angleLerp(k.rot, Math.atan2(-k.x, -k.z), Math.min(1, dt * 4));
+            }
+            const d = Math.hypot(k.x, k.z);
+            if (d > KID_TETHER && k.state !== 'return') { k.x *= KID_TETHER / d; k.z *= KID_TETHER / d; }
+            this.pushOut(k, 0.3);
+        }
+    }
+
+    // ------------------------------------------------------------ pickups, corpses, particles
+    updatePickups(dt) {
+        const p = this.player;
+        for (let i = this.pickups.length - 1; i >= 0; i--) {
+            const u = this.pickups[i];
+            u.t += dt;
+            u.mesh.rotation.y += dt * 2.2;
+            u.mesh.children.forEach((c, n, all) => { if (n < all.length - 1) c.position.y += Math.sin(this.time * 4) * 0.002; });
+            u.mesh.visible = u.t < 9 || Math.floor(u.t * 8) % 2 === 0;
+            const taken = Math.hypot(p.x - u.x, p.z - u.z) < 1.1;
+            if (taken) {
+                this.sound.pickup();
+                if (u.type === 'rapid') {
+                    p.rapid = 8; p.reloading = 0; p.shells = MAG_SIZE;
+                    this.floatText('RAPID FIRE!', p.x, 2.4, p.z, 'big');
+                } else {
+                    this.explode(u.x, u.z);
+                }
+            }
+            if (taken || u.t > 12) {
+                this.scene.remove(u.mesh);
+                this.pickups.splice(i, 1);
+            }
+        }
+    }
+
+    explode(x, z) {
+        this.floatText('KABOOM!', x, 2.6, z, 'big');
+        this.sound.boom();
+        this.shake = 1;
+        this.flash.color.setHex(0xff9a4a);
+        this.flash.position.set(x, 2, z);
+        this.flash.intensity = 16;
+        this.flash.distance = 30;
+        this.burst(x, 0.6, z, 26, 'ember', 9, 0.8, 0.2);
+        this.burst(x, 0.4, z, 16, 'dust', 7, 0.9, 0.25);
+        this.burst(x, 0.8, z, 10, 'smoke', 3, 1.2, 0.4);
+        for (const h of this.hogs.slice()) {
+            const dx = h.x - x, dz = h.z - z, d = Math.hypot(dx, dz) || 0.001;
+            if (d < 7) this.damageHog(h, d < 4.5 ? 12 : 4, dx / d * 2.5, dz / d * 2.5);
+        }
+    }
+
+    updateCorpses(dt) {
+        for (let i = this.corpses.length - 1; i >= 0; i--) {
+            const c = this.corpses[i];
+            c.t += dt;
+            const m = c.mesh;
+            m.position.x += c.vx * dt; m.position.z += c.vz * dt;
+            const decay = Math.exp(-5 * dt);
+            c.vx *= decay; c.vz *= decay;
+            const roll = Math.min(c.t / 0.28, 1);
+            m.rotation.z = roll * Math.PI / 2 * (c.spin < 0 ? -1 : 1);
+            m.rotation.y += c.spin * dt * 3 * (1 - roll);
+            m.position.y = Math.sin(roll * Math.PI) * 0.5 + roll * 0.28 * c.scale;
+            if (c.t > 1.1) {
+                const k = Math.max(0, 1 - (c.t - 1.1) / 0.5);
+                m.scale.setScalar(c.scale * k);
+                if (k <= 0) { this.scene.remove(m); this.corpses.splice(i, 1); }
+            }
+        }
+    }
+
+    updateParticles(dt) {
+        for (let i = this.particles.length - 1; i >= 0; i--) {
+            const q = this.particles[i];
+            q.t += dt;
+            if (q.t >= q.life) { this.scene.remove(q.mesh); this.particles.splice(i, 1); continue; }
+            q.vy += q.g * dt;
+            const m = q.mesh;
+            m.position.x += q.vx * dt; m.position.y += q.vy * dt; m.position.z += q.vz * dt;
+            if (m.position.y < 0.04) { m.position.y = 0.04; q.vy *= -0.3; q.vx *= 0.6; q.vz *= 0.6; }
+            m.rotation.x += dt * 6; m.rotation.y += dt * 4;
+            m.scale.setScalar(q.s * (1 - q.t / q.life));
+        }
+    }
+
+    // ------------------------------------------------------------ frame
+    update(dt) {
+        this.updatePlayer(dt);
+        this.updatePellets(dt);
+
+        if (this.intermission > 0) {
+            this.intermission -= dt;
+            if (this.intermission <= 0) this.nextWave();
+        } else if (this.queue.length) {
+            this.spawnT -= dt;
+            if (this.spawnT <= 0) {
+                this.spawnHog(this.queue.pop());
+                this.spawnT = Math.max(0.3, 1.25 - this.wave * 0.08) * rand(0.6, 1.3);
+            }
+        } else if (!this.hogs.length && this.state === 'playing') {
+            const alive = this.kids.filter(k => !k.gone).length;
+            const bonus = alive * 20 * this.wave;
+            this.score += bonus;
+            this.banner('Wave ' + this.wave + ' cleared', alive + ' kids safe  +' + bonus);
+            this.intermission = 3.6;
+        }
+
+        this.updateHogs(dt);
+        this.updateKids(dt);
+        this.updatePickups(dt);
+
+        if (this.comboT > 0) {
+            this.comboT -= dt;
+            if (this.comboT <= 0) this.combo = 0;
+        }
+        this.gruntT -= dt;
+        if (this.gruntT <= 0) {
+            this.gruntT = rand(2.5, 6);
+            if (this.hogs.length) this.sound.grunt(0.22);
+        }
+        this.updateHud();
+    }
+
+    updateHud() {
+        const p = this.player;
+        this.$('score').textContent = this.score;
+        const mult = this.multiplier();
+        this.$('combo').textContent = mult > 1 ? 'COMBO x' + mult : '';
+        this.$('wave').textContent = 'Wave ' + Math.max(1, this.wave) + (this.hard ? ' · Hard' : '');
+        const left = this.queue.length + this.hogs.length;
+        this.$('hogsLeft').textContent = this.intermission > 0 ? 'Get ready…' : left + (left === 1 ? ' hog left' : ' hogs left');
+        this.kids.forEach((k, i) => {
+            this.kidIcons[i].className = k.gone ? 'lost' : (k.state === 'carried' ? 'carried ' : '') + (k.hp < KID_HP ? 'hurt' + k.hp : '');
+        });
+        const rapid = p.rapid > 0;
+        this.shellIcons.forEach((s, i) => s.classList.toggle('spent', !rapid && i >= p.shells));
+        this.$('ammoNote').textContent = rapid ? 'RAPID FIRE' : p.reloading > 0 ? 'RELOADING…' : p.shells === 0 ? 'PRESS R' : '';
+        this.$('powerBar').style.width = rapid ? (p.rapid / 8 * 100) + '%' : '0';
+        if (this.fpsView) this.drawMinimap();
+    }
+
+    // Radar for first person: forward is up, the player is in the middle.
+    drawMinimap() {
+        const g = this.mapCtx, S = 340, c = S / 2, R = c - 6, range = 21, p = this.player;
+        const fx = Math.sin(p.rot), fz = Math.cos(p.rot);
+        const dot = (x, z, r, color, ring) => {
+            const dx = x - p.x, dz = z - p.z;
+            let u = (-fz * dx + fx * dz) / range, v = (fx * dx + fz * dz) / range;
+            const len = Math.hypot(u, v);
+            if (len > 0.94) { u *= 0.94 / len; v *= 0.94 / len; }
+            g.beginPath();
+            g.arc(c + u * R, c - v * R, r, 0, TAU);
+            g.fillStyle = color;
+            g.fill();
+            if (ring) { g.lineWidth = 3; g.strokeStyle = '#fff'; g.stroke(); }
+        };
+        g.clearRect(0, 0, S, S);
+        g.beginPath();
+        g.arc(c, c, R, 0, TAU);
+        g.fillStyle = 'rgba(14,16,28,0.72)';
+        g.fill();
+        g.lineWidth = 2;
+        g.strokeStyle = 'rgba(246,234,208,0.3)';
+        g.stroke();
+        dot(0, 0, ARENA_R / range * R * 0.5, 'rgba(255,138,60,0.12)');
+        dot(0, 0, 9, '#ff8a3c');
+        for (const u of this.pickups) dot(u.x, u.z, 7, '#ffd84a');
+        const blink = Math.floor(this.time * 6) % 2 === 0;
+        for (const h of this.hogs) {
+            if (h.carrying) dot(h.x, h.z, 11, blink ? '#ff2a1a' : '#ffffff', true);
+            else dot(h.x, h.z, h.type === 'boar' ? 10 : h.type === 'piglet' ? 5 : 7, h.type === 'boar' ? '#b8743a' : '#ff8f8f');
+        }
+        for (const k of this.kids) if (!k.gone && k.state !== 'carried') dot(k.x, k.z, 6, '#8fe37a');
+        g.beginPath();
+        g.moveTo(c, c - 13); g.lineTo(c + 9, c + 9); g.lineTo(c, c + 4); g.lineTo(c - 9, c + 9);
+        g.closePath();
+        g.fillStyle = '#f6ead0';
+        g.fill();
+    }
+
+    syncMeshes(dt) {
+        const t = this.time;
+        // Farmer
+        const p = this.player, pu = p.mesh.userData;
+        p.mesh.position.set(p.x, 0, p.z);
+        p.mesh.rotation.y = p.rot;
+        const swing = p.moving ? Math.sin(p.walk) * 0.7 : 0;
+        pu.legL.rotation.x = swing; pu.legR.rotation.x = -swing;
+        pu.inner.position.y = p.moving ? Math.abs(Math.sin(p.walk)) * 0.06 : Math.sin(t * 2.4) * 0.015;
+        pu.inner.rotation.x = p.stun > 0 ? -0.5 : 0;
+        pu.upper.rotation.x = -p.recoil * 0.16;
+        pu.gun.position.z = 0.28 - p.recoil * 0.16;
+        pu.gun.rotation.x = -p.recoil * 0.3 + (p.reloading > 0 && p.rapid <= 0 ? 0.7 : 0);
+
+        const fx = Math.sin(p.rot), fz = Math.cos(p.rot);
+        if (this.fpsView) {
+            const cp = Math.cos(this.pitch), sp = Math.sin(this.pitch);
+            this.torch.position.set(p.x + fx * 0.5, 1.6, p.z + fz * 0.5);
+            this.torch.target.position.set(p.x + fx * cp * 9, 1.6 + sp * 9, p.z + fz * cp * 9);
         } else {
-            // Regular shooting
-            const bulletGeometry = new THREE.SphereGeometry(0.05, 8, 8);
-            const bulletMaterial = new THREE.MeshLambertMaterial({ color: 0xffff00 });
-            const bullet = new THREE.Mesh(bulletGeometry, bulletMaterial);
-            
-            bullet.position.copy(this.player.position);
-            bullet.position.y += 0.5;
-            
-            this.bullets.push(bullet);
-            this.scene.add(bullet);
+            this.torch.position.set(p.x + fx * 0.4, 1.5, p.z + fz * 0.4);
+            this.torch.target.position.set(p.x + fx * 9, 0.2, p.z + fz * 9);
+        }
+
+        // Hogs
+        for (const h of this.hogs) {
+            const u = h.mesh.userData, s = h.cfg.scale;
+            h.mesh.position.set(h.x, 0, h.z);
+            h.mesh.rotation.y = h.rot;
+            const gait = t * (4 + h.moveSpeed * 3.2) / Math.sqrt(s) + h.phase;
+            u.legs.forEach((leg, n) => { leg.rotation.x = Math.sin(gait + (n === 0 || n === 3 ? 0 : Math.PI)) * 0.75; });
+            u.body.position.y = Math.abs(Math.sin(gait)) * 0.05;
+            u.body.rotation.z = Math.sin(gait) * 0.05;
+            u.head.rotation.x = h.carrying ? -0.25 : Math.sin(gait * 0.5) * 0.08;
+            u.tail.rotation.x = Math.sin(t * 9 + h.phase) * 0.5;
+            const punch = 1 + h.punch * 0.18;
+            h.mesh.scale.set(s * punch, s * (2 - punch), s * punch);
+            if (h.carrying) {
+                const k = h.carrying, ku = k.mesh.userData;
+                k.x = h.x; k.z = h.z;
+                k.mesh.position.set(h.x, 1.0 * s, h.z);
+                k.mesh.rotation.y = h.rot + Math.PI / 2;
+                ku.inner.rotation.x = -Math.PI / 2;
+                ku.inner.position.set(0, 0, 0.85);
+                const flail = Math.sin(t * 18 + k.i);
+                ku.armL.rotation.set(0, 0, -2.6 + flail * 0.4);
+                ku.armR.rotation.set(0, 0, 2.6 + flail * 0.4);
+                ku.legL.rotation.x = flail * 0.6; ku.legR.rotation.x = -flail * 0.6;
+                ku.alert.visible = true;
+                k.mesh.scale.setScalar(0.8 * (1 + k.hurt * 0.3));
+                ku.alert.position.y = 3.6 + Math.sin(t * 8) * 0.25;
+            }
+        }
+
+        // Kids on foot
+        for (const k of this.kids) {
+            if (k.gone || k.state === 'carried') continue;
+            const u = k.mesh.userData;
+            k.mesh.position.set(k.x, 0, k.z);
+            k.mesh.rotation.y = k.rot;
+            k.mesh.scale.setScalar(0.8 * (1 + k.hurt * 0.3));
+            u.inner.rotation.x = 0;
+            u.inner.position.set(0, k.moving ? Math.abs(Math.sin(k.phase)) * 0.08 : 0, 0);
+            u.alert.visible = false;
+            const sw = k.moving ? Math.sin(k.phase) * 0.8 : 0;
+            u.legL.rotation.x = sw; u.legR.rotation.x = -sw;
+            if (k.scared > 0.2) {
+                const w = Math.sin(t * 16 + k.i) * 0.3;
+                u.armL.rotation.set(0, 0, -2.7 + w);
+                u.armR.rotation.set(0, 0, 2.7 - w);
+            } else {
+                u.armL.rotation.set(-sw, 0, -0.12);
+                u.armR.rotation.set(sw, 0, 0.12);
+            }
         }
     }
-    
-    meleeAttack(hog) {
-        // Kill the hog instantly with melee
-        this.killHog(hog);
-        
-        // Create melee effect
-        this.createMeleeEffect(hog.position);
-    }
-    
-    createMeleeEffect(position) {
-        // Create a brief flash effect for melee attack
-        const flashGeometry = new THREE.SphereGeometry(0.8, 8, 8);
-        const flashMaterial = new THREE.MeshBasicMaterial({ 
-            color: 0xff4444, 
-            transparent: true, 
-            opacity: 0.8 
+
+    updateAmbient(dt) {
+        const t = this.time;
+        // Fire
+        const flick = 0.82 + Math.sin(t * 11) * 0.08 + Math.sin(t * 23.7) * 0.06 + Math.random() * 0.06;
+        this.fireLight.intensity = 2.5 * flick;
+        this.flames.forEach((f, i) => {
+            const base = 1.1 - i * 0.2;
+            f.scale.y = base * (0.85 + Math.sin(t * (9 + i * 3) + i) * 0.18 + Math.random() * 0.08);
+            f.position.y = 0.2 + f.scale.y / 2;
+            f.rotation.y += dt * (2 + i);
         });
-        const flash = new THREE.Mesh(flashGeometry, flashMaterial);
-        flash.position.copy(position);
-        this.scene.add(flash);
-        
-        // Remove flash after short duration
-        setTimeout(() => {
-            this.scene.remove(flash);
-        }, 150);
-    }
-    
-    killHog(hog) {
-        // Remove hog from scene and arrays
-        this.scene.remove(hog);
-        const index = this.hogs.indexOf(hog);
-        if (index > -1) {
-            this.hogs.splice(index, 1);
-        }
-        
-        // Play death sound and update score
-        this.playRandomSqueal();
-        this.score += 10;
-        document.getElementById('score').textContent = this.score;
-        
-        // Create death effect (bone pile)
-        this.createDeathEffect(hog.position);
-    }
-    
-    updatePlayer() {
-        const moveSpeed = 0.15;
-        const boundaries = { x: 10, y: 5 };
-        
-        // Horizontal movement
-        if (this.keys['ArrowLeft'] && this.player.position.x > -boundaries.x) {
-            this.player.position.x -= moveSpeed;
-        }
-        if (this.keys['ArrowRight'] && this.player.position.x < boundaries.x) {
-            this.player.position.x += moveSpeed;
-        }
-        
-        // Vertical movement
-        if (this.keys['ArrowUp'] && this.player.position.y < -2) {
-            this.player.position.y += moveSpeed;
-        }
-        if (this.keys['ArrowDown'] && this.player.position.y > -boundaries.y) {
-            this.player.position.y -= moveSpeed;
-        }
-        
-        // Alternative movement with WASD
-        if (this.keys['KeyA'] && this.player.position.x > -boundaries.x) {
-            this.player.position.x -= moveSpeed;
-        }
-        if (this.keys['KeyD'] && this.player.position.x < boundaries.x) {
-            this.player.position.x += moveSpeed;
-        }
-        if (this.keys['KeyW'] && this.player.position.y < -2) {
-            this.player.position.y += moveSpeed;
-        }
-        if (this.keys['KeyS'] && this.player.position.y > -boundaries.y) {
-            this.player.position.y -= moveSpeed;
-        }
-        
-        // Rotate player to face the direction of movement
-        if (this.keys['ArrowLeft'] || this.keys['KeyA']) {
-            this.player.rotation.y = Math.PI / 8;
-        } else if (this.keys['ArrowRight'] || this.keys['KeyD']) {
-            this.player.rotation.y = -Math.PI / 8;
-        } else {
-            this.player.rotation.y = 0;
-        }
-    }
-    
-    animatePlayer(time) {
-        // Breathing animation
-        const breathingSpeed = 3;
-        const breathingAmount = 0.02;
-        this.player.position.y += Math.sin(time * breathingSpeed) * breathingAmount;
-        
-        // Subtle idle sway
-        const swaySpeed = 1.5;
-        const swayAmount = 0.01;
-        this.player.rotation.z = Math.sin(time * swaySpeed) * swayAmount;
-        
-        // Head bobbing (animate the head if it exists)
-        if (this.player.children.length > 0) {
-            const head = this.player.children[0]; // First child should be head
-            if (head) {
-                head.rotation.y = Math.sin(time * 2) * 0.05; // Look around slightly
-                head.position.y += Math.sin(time * 4) * 0.01; // Small head bob
-            }
-        }
-        
-        // Arm movement animation
-        if (this.player.children.length > 4) {
-            const leftArm = this.player.children[3]; // Left arm
-            const rightArm = this.player.children[4]; // Right arm
-            
-            if (leftArm && rightArm) {
-                // Subtle arm sway
-                leftArm.rotation.z = Math.PI / 4 + Math.sin(time * 1.8) * 0.1;
-                rightArm.rotation.z = -Math.PI / 4 - Math.sin(time * 1.8) * 0.1;
-                
-                // Breathing affects arms
-                leftArm.rotation.x = Math.sin(time * 3) * 0.05;
-                rightArm.rotation.x = Math.sin(time * 3) * 0.05;
-            }
-        }
-        
-        // Shotgun bobbing (if shotgun exists)
-        if (this.player.children.length > 8) {
-            const shotgunBarrel = this.player.children[7]; // Shotgun barrel
-            const shotgunStock = this.player.children[8]; // Shotgun stock
-            
-            if (shotgunBarrel) {
-                shotgunBarrel.rotation.x += Math.sin(time * 3) * 0.01;
-                shotgunBarrel.position.y += Math.sin(time * 3) * 0.005;
-            }
-            
-            if (shotgunStock) {
-                shotgunStock.rotation.x += Math.sin(time * 3) * 0.01;
-                shotgunStock.position.y += Math.sin(time * 3) * 0.005;
-            }
-        }
-        
-        // Walking animation when moving
-        if (this.keys['ArrowLeft'] || this.keys['ArrowRight'] || this.keys['ArrowUp'] || this.keys['ArrowDown'] ||
-            this.keys['KeyA'] || this.keys['KeyD'] || this.keys['KeyW'] || this.keys['KeyS']) {
-            
-            const walkSpeed = 15;
-            const walkCycle = time * walkSpeed;
-            
-            // Enhanced walking bobbing
-            this.player.position.y += Math.sin(walkCycle) * 0.05;
-            
-            // Walking body rotation
-            this.player.rotation.z += Math.sin(walkCycle) * 0.03;
-            
-            // Leg movement during walking
-            if (this.player.children.length > 6) {
-                const leftLeg = this.player.children[5]; // Left leg
-                const rightLeg = this.player.children[6]; // Right leg
-                
-                if (leftLeg && rightLeg) {
-                    leftLeg.rotation.x = Math.sin(walkCycle) * 0.3;
-                    rightLeg.rotation.x = -Math.sin(walkCycle) * 0.3;
-                }
-            }
-            
-            // More pronounced arm swing when walking
-            if (this.player.children.length > 4) {
-                const leftArm = this.player.children[3];
-                const rightArm = this.player.children[4];
-                
-                if (leftArm && rightArm) {
-                    leftArm.rotation.z = Math.PI / 4 + Math.sin(walkCycle) * 0.2;
-                    rightArm.rotation.z = -Math.PI / 4 - Math.sin(walkCycle) * 0.2;
-                }
-            }
-        }
-    }
-    
-    updateBullets() {
-        for (let i = this.bullets.length - 1; i >= 0; i--) {
-            const bullet = this.bullets[i];
-            bullet.position.y += 0.2;
-            
-            if (bullet.position.y > 6) {
-                this.scene.remove(bullet);
-                this.bullets.splice(i, 1);
-            }
-        }
-    }
-    
-    updateHogs() {
-        const time = Date.now() * 0.001;
-        
-        this.hogs.forEach(hog => {
-            const userData = hog.userData;
-            
-            // Skip if stragler hasn't arrived yet
-            if (userData.movementType === 'stragler' && userData.arrivalDelay > 0) {
-                userData.arrivalDelay -= 0.016;
-                return;
-            }
-            
-            // Different movement patterns based on type
-            switch(userData.movementType) {
-                case 'swarm':
-                    this.updateSwarmHog(hog, time);
-                    break;
-                case 'stragler':
-                    this.updateStraglerHog(hog, time);
-                    break;
-                case 'elite':
-                    this.updateEliteHog(hog, time);
-                    break;
-            }
-            
-            // Common animation for all hogs
-            this.animateHog(hog, time);
+        if (Math.random() < dt * 9) this.burst(rand(-0.3, 0.3), 0.8, rand(-0.3, 0.3), 1, 'ember', 0.5, 1.4, 0.06);
+        this.flash.intensity *= Math.exp(-16 * dt);
+        if (this.flash.intensity < 0.02) this.flash.intensity = 0;
+
+        // Fireflies
+        const arr = this.fireflies.geometry.attributes.position.array;
+        this.fireflySeeds.forEach((f, i) => {
+            arr[i * 3] = f.x + Math.sin(t * f.s + f.p) * 1.2;
+            arr[i * 3 + 1] = f.y + Math.sin(t * f.s * 1.7 + f.p) * 0.4;
+            arr[i * 3 + 2] = f.z + Math.cos(t * f.s * 0.8 + f.p) * 1.2;
         });
+        this.fireflies.geometry.attributes.position.needsUpdate = true;
+        this.fireflies.material.opacity = 0.6 + Math.sin(t * 2.3) * 0.3;
+
+        this.updateParticles(dt);
+        this.updateCorpses(dt);
     }
-    
-    updateSwarmHog(hog, time) {
-        const userData = hog.userData;
-        
-        // Swarm behavior - move toward children with some wandering
-        if (!userData.targetChild && this.children.length > 0) {
-            userData.targetChild = this.children[Math.floor(Math.random() * this.children.length)];
+
+    updateCamera(dt) {
+        const p = this.player;
+        if (this.fpsView) {
+            this.shake = Math.max(0, this.shake - dt * 2.4);
+            const s = this.shake * this.shake * 0.12;
+            const bob = p.moving ? Math.sin(p.walk) : 0;
+            this.camera.position.set(p.x + rand(-s, s), 1.72 + Math.abs(bob) * 0.05 + rand(-s, s), p.z + rand(-s, s));
+            this.camera.rotation.set(this.pitch + p.recoil * 0.035, p.rot + Math.PI, p.stun > 0 ? Math.sin(p.stun * 14) * 0.12 : 0, 'YXZ');
+            this.camera.updateMatrixWorld();
+            const reloading = p.reloading > 0 && p.rapid <= 0;
+            const dip = reloading ? Math.min(1, Math.min(p.reloading, 1.25 - p.reloading) * 5) : 0;
+            const vm = this.viewModel;
+            vm.position.set(0.19 + bob * 0.008, -0.19 - Math.abs(bob) * 0.01 - dip * 0.14, -0.12 + p.recoil * 0.1);
+            vm.rotation.set(p.recoil * 0.22 - dip * 0.5, 0.03, dip * 0.3);
+            return;
         }
-        
-        if (userData.targetChild) {
-            const dx = userData.targetChild.position.x - hog.position.x;
-            const dy = userData.targetChild.position.y - hog.position.y;
-            const distance = Math.sqrt(dx * dx + dy * dy);
-            
-            if (distance > 0.1) {
-                // Calculate desired facing direction (head points in +X direction)
-                const targetAngle = Math.atan2(dy, dx);
-                
-                // Gradually turn toward target
-                let angleDiff = targetAngle - hog.rotation.y;
-                // Normalize angle difference to [-π, π]
-                while (angleDiff > Math.PI) angleDiff -= 2 * Math.PI;
-                while (angleDiff < -Math.PI) angleDiff += 2 * Math.PI;
-                
-                // Turn gradually around Y-axis (keep belly down)
-                const turnSpeed = 0.05;
-                hog.rotation.y += angleDiff * turnSpeed;
-                
-                // Move forward in facing direction (head points in +X direction)
-                const forward = userData.speed;
-                hog.position.x += Math.cos(hog.rotation.y) * forward;
-                hog.position.y += Math.sin(hog.rotation.y) * forward;
-                
-                // Add wandering by slightly adjusting rotation
-                userData.wanderAngle += (Math.random() - 0.5) * 0.1;
-                hog.rotation.y += userData.wanderAngle * 0.02;
-            }
-        } else {
-            // Default: face downward and move forward
-            const targetAngle = 0; // Facing down
-            let angleDiff = targetAngle - hog.rotation.y;
-            while (angleDiff > Math.PI) angleDiff -= 2 * Math.PI;
-            while (angleDiff < -Math.PI) angleDiff += 2 * Math.PI;
-            
-            hog.rotation.y += angleDiff * 0.02;
-            hog.position.y -= userData.speed;
-        }
-        
-        // Add some flocking behavior - avoid crowding
-        this.hogs.forEach(otherHog => {
-            if (otherHog !== hog) {
-                const dx = hog.position.x - otherHog.position.x;
-                const dy = hog.position.y - otherHog.position.y;
-                const distance = Math.sqrt(dx * dx + dy * dy);
-                
-                if (distance < 0.8 && distance > 0) {
-                    // Turn away from crowding rather than sliding sideways
-                    const avoidAngle = Math.atan2(dy, dx);
-                    let angleDiff = avoidAngle - hog.rotation.y;
-                    while (angleDiff > Math.PI) angleDiff -= 2 * Math.PI;
-                    while (angleDiff < -Math.PI) angleDiff += 2 * Math.PI;
-                    
-                    hog.rotation.y += angleDiff * 0.02;
-                }
-            }
-        });
+        const playing = this.state === 'playing' || this.state === 'paused';
+        const tx = playing ? p.x * 0.55 : Math.sin(this.time * 0.15) * 1.5;
+        const tz = playing ? p.z * 0.55 : 0;
+        const k = Math.min(1, dt * 4);
+        this.camTarget.x += (tx - this.camTarget.x) * k;
+        this.camTarget.z += (tz - this.camTarget.z) * k;
+        this.shake = Math.max(0, this.shake - dt * 2.4);
+        const s = this.shake * this.shake * 0.9;
+        this.camera.position.set(this.camTarget.x + rand(-s, s), 18.5 + rand(-s, s), this.camTarget.z + 12.5 + rand(-s, s));
+        this.camera.lookAt(this.camTarget.x, 0, this.camTarget.z + 0.6);
+        this.camera.updateMatrixWorld();
+
+        this.raycaster.setFromCamera(this.mouse, this.camera);
+        const hit = this.raycaster.ray.intersectPlane(this.groundPlane, new THREE.Vector3());
+        if (hit) this.aim.copy(hit);
+        this.reticle.position.set(this.aim.x, 0.05, this.aim.z);
+        const pulse = 1 + this.player.recoil * 0.5;
+        this.reticle.scale.set(pulse, pulse, pulse);
     }
-    
-    updateStraglerHog(hog, time) {
-        const userData = hog.userData;
-        
-        // Individual pathfinding toward children
-        if (!userData.targetChild && this.children.length > 0) {
-            userData.targetChild = this.children[Math.floor(Math.random() * this.children.length)];
+
+    loop(now) {
+        requestAnimationFrame(t => this.loop(t));
+        const dt = Math.min((now - this.last) / 1000, 0.05);
+        this.last = now;
+        if (this.state !== 'paused') {
+            this.time += dt;
+            if (this.state === 'playing') this.update(dt);
+            else this.updateKids(dt);
+            this.updateAmbient(dt);
+            this.syncMeshes(dt);
         }
-        
-        if (userData.targetChild) {
-            const dx = userData.targetChild.position.x - hog.position.x;
-            const dy = userData.targetChild.position.y - hog.position.y;
-            const distance = Math.sqrt(dx * dx + dy * dy);
-            
-            if (distance > 0.1) {
-                // Calculate desired facing direction (head points in +X direction)
-                const targetAngle = Math.atan2(dy, dx);
-                
-                // Turn toward target
-                let angleDiff = targetAngle - hog.rotation.y;
-                while (angleDiff > Math.PI) angleDiff -= 2 * Math.PI;
-                while (angleDiff < -Math.PI) angleDiff += 2 * Math.PI;
-                
-                const turnSpeed = 0.08; // Faster turning for straglers
-                hog.rotation.y += angleDiff * turnSpeed;
-                
-                // Move forward in facing direction (head points in +X direction)
-                hog.position.x += Math.cos(hog.rotation.y) * userData.speed;
-                hog.position.y += Math.sin(hog.rotation.y) * userData.speed;
-            }
-        }
-        
-        // Add some random wandering by adjusting rotation
-        userData.wanderAngle += (Math.random() - 0.5) * 0.05;
-        hog.rotation.y += userData.wanderAngle * 0.01;
-    }
-    
-    updateEliteHog(hog, time) {
-        const userData = hog.userData;
-        
-        // Elite hogs are more aggressive and faster
-        if (!userData.targetChild && this.children.length > 0) {
-            // Target closest child
-            let closestChild = null;
-            let closestDistance = Infinity;
-            
-            this.children.forEach(child => {
-                const distance = hog.position.distanceTo(child.position);
-                if (distance < closestDistance) {
-                    closestDistance = distance;
-                    closestChild = child;
-                }
-            });
-            
-            userData.targetChild = closestChild;
-        }
-        
-        if (userData.targetChild) {
-            const dx = userData.targetChild.position.x - hog.position.x;
-            const dy = userData.targetChild.position.y - hog.position.y;
-            const distance = Math.sqrt(dx * dx + dy * dy);
-            
-            if (distance > 0.1) {
-                // Calculate desired facing direction (head points in +X direction)
-                const targetAngle = Math.atan2(dy, dx);
-                
-                // Add zigzag by modifying target angle
-                userData.zigzagPhase += 0.1;
-                const zigzagAngle = targetAngle + Math.sin(userData.zigzagPhase) * 0.3;
-                
-                // Turn toward zigzag direction
-                let angleDiff = zigzagAngle - hog.rotation.y;
-                while (angleDiff > Math.PI) angleDiff -= 2 * Math.PI;
-                while (angleDiff < -Math.PI) angleDiff += 2 * Math.PI;
-                
-                const turnSpeed = 0.1; // Very fast turning for elites
-                hog.rotation.y += angleDiff * turnSpeed;
-                
-                // Move forward in facing direction (head points in +X direction)
-                hog.position.x += Math.cos(hog.rotation.y) * userData.speed;
-                hog.position.y += Math.sin(hog.rotation.y) * userData.speed;
-            }
-        }
-        
-        // Charge behavior when close to children
-        if (userData.targetChild) {
-            const distance = hog.position.distanceTo(userData.targetChild.position);
-            if (distance < 3) {
-                userData.speed = Math.min(userData.speed * 1.01, 0.08); // Speed up when close
-            }
-        }
-    }
-    
-    animateHog(hog, time) {
-        const userData = hog.userData;
-        
-        // Walking animation
-        const walkSpeed = 10;
-        const walkCycle = time * walkSpeed + userData.walkPhase;
-        
-        // Subtle body bobbing while walking
-        const bobAmount = userData.isElite ? 0.03 : 0.02;
-        hog.position.y += Math.sin(walkCycle * 2) * bobAmount;
-        
-        // Minimal body rotation for walking (keep belly down)
-        hog.rotation.z = Math.sin(walkCycle) * 0.03;
-        
-        // Enhanced leg animation - find and animate all legs
-        hog.children.forEach(child => {
-            if (child.userData && child.userData.legIndex !== undefined) {
-                const legIndex = child.userData.legIndex;
-                
-                // Create proper walking gait - front legs opposite to back legs
-                const isBackLeg = legIndex >= 2;
-                const legPair = legIndex % 2; // 0 = left, 1 = right
-                
-                // Diagonal gait: front-left with back-right, front-right with back-left
-                let legPhase = walkCycle + legPair * Math.PI;
-                if (isBackLeg) {
-                    legPhase += Math.PI; // Back legs opposite phase to front legs
-                }
-                
-                // More pronounced leg movement
-                child.rotation.x = Math.sin(legPhase) * 0.8;
-                
-                // Add slight forward/backward leg movement
-                const baseZ = child.userData.baseZ || child.position.z;
-                if (!child.userData.baseZ) child.userData.baseZ = baseZ;
-                child.position.z = baseZ + Math.sin(legPhase) * 0.15;
-                
-                // Slight up/down movement for realistic stepping
-                const baseY = child.userData.baseY || child.position.y;
-                if (!child.userData.baseY) child.userData.baseY = baseY;
-                child.position.y = baseY + Math.abs(Math.sin(legPhase)) * 0.08;
-            }
-        });
-        
-        // Subtle tail wagging
-        hog.children.forEach(child => {
-            if (child.userData && child.userData.isTail) {
-                // Gentle tail wagging
-                child.rotation.z = Math.sin(time * 4 + userData.animationOffset) * 0.2;
-                child.rotation.y = Math.sin(time * 3 + userData.animationOffset) * 0.15;
-                child.rotation.x = Math.sin(time * 2 + userData.animationOffset) * 0.05;
-                
-                // Subtle bounce to individual segments
-                child.children.forEach((segment, index) => {
-                    const segmentPhase = time * 6 + userData.animationOffset + index * 0.3;
-                    const baseY = segment.userData.baseY || segment.position.y;
-                    if (!segment.userData.baseY) segment.userData.baseY = baseY;
-                    segment.position.y = baseY + Math.sin(segmentPhase) * 0.005;
-                });
-            }
-        });
-    }
-    
-    checkCollisions() {
-        for (let i = this.bullets.length - 1; i >= 0; i--) {
-            const bullet = this.bullets[i];
-            
-            for (let j = this.hogs.length - 1; j >= 0; j--) {
-                const hog = this.hogs[j];
-                // Better hitbox detection for elongated pig body
-                const dx = bullet.position.x - hog.position.x;
-                const dy = bullet.position.y - hog.position.y;
-                const dz = bullet.position.z - hog.position.z;
-                
-                // Pig body is cylindrical, roughly 0.8 long x 0.5 wide x 0.5 high
-                // Create an elliptical hitbox that matches the pig's actual shape
-                const hitboxWidth = 0.9;   // X-axis (length of pig)
-                const hitboxHeight = 0.4;  // Y-axis (height of pig)
-                const hitboxDepth = 0.4;   // Z-axis (width of pig)
-                
-                // Elliptical collision detection
-                const normalizedDistance = (dx * dx) / (hitboxWidth * hitboxWidth) + 
-                                         (dy * dy) / (hitboxHeight * hitboxHeight) + 
-                                         (dz * dz) / (hitboxDepth * hitboxDepth);
-                
-                if (normalizedDistance < 1) {
-                    this.scene.remove(bullet);
-                    this.bullets.splice(i, 1);
-                    this.killHog(hog);
-                    break;
-                }
-            }
-        }
-        
-        // Check if hogs reached the children
-        for (let i = this.hogs.length - 1; i >= 0; i--) {
-            const hog = this.hogs[i];
-            
-            for (let j = this.children.length - 1; j >= 0; j--) {
-                const child = this.children[j];
-                const distance = hog.position.distanceTo(child.position);
-                
-                if (distance < 0.6) {
-                    // Create bone pile where child died
-                    const bonePile = this.createBonePile(child.position);
-                    this.scene.add(bonePile);
-                    
-                    // Remove child
-                    this.scene.remove(child);
-                    this.children.splice(j, 1);
-                    this.childrenRemaining--;
-                    document.getElementById('children').textContent = this.childrenRemaining;
-                    
-                    // Remove the hog too (it's busy eating)
-                    this.scene.remove(hog);
-                    this.hogs.splice(i, 1);
-                    
-                    // Play a different sound for eating children
-                    this.playRandomSqueal();
-                    
-                    break;
-                }
-            }
-        }
-        
-        // Check if all children are eaten
-        if (this.children.length === 0) {
-            this.showGameOver('All Children Eaten!', 'The hogs have won! Score: ' + this.score);
-        }
-        
-        // Remove hogs that get too close to player (they give up and leave)
-        for (let i = this.hogs.length - 1; i >= 0; i--) {
-            const hog = this.hogs[i];
-            if (hog.position.y < -4.8) {
-                this.scene.remove(hog);
-                this.hogs.splice(i, 1);
-            }
-        }
-        
-        // Check win condition
-        if (this.hogs.length === 0) {
-            this.showGameOver('You Win!', 'Score: ' + this.score);
-        }
-    }
-    
-    showGameOver(title, message) {
-        document.getElementById('popupTitle').textContent = title;
-        document.getElementById('finalScore').textContent = this.score;
-        document.getElementById('gameOverPopup').style.display = 'block';
-    }
-    
-    updateChildren() {
-        const time = Date.now() * 0.001;
-        const screenBounds = { x: 8, y: 6, minY: -5 };
-        
-        this.children.forEach(child => {
-            const userData = child.userData;
-            
-            // Calculate panic level based on nearby hogs
-            userData.panicLevel = this.calculateChildPanicLevel(child);
-            
-            // Find nearest hog threat
-            const nearestHog = this.findNearestHog(child);
-            
-            // Update movement target based on threats
-            userData.changeDirectionTimer -= 0.016;
-            
-            if (nearestHog && nearestHog.distance < 4) {
-                // Flee from nearest hog
-                const fleeX = child.position.x - nearestHog.hog.position.x;
-                const fleeY = child.position.y - nearestHog.hog.position.y;
-                const fleeDistance = Math.sqrt(fleeX * fleeX + fleeY * fleeY);
-                
-                if (fleeDistance > 0) {
-                    userData.fleeDirection.x = fleeX / fleeDistance;
-                    userData.fleeDirection.y = fleeY / fleeDistance;
-                    userData.lastSafeDirection.x = userData.fleeDirection.x;
-                    userData.lastSafeDirection.y = userData.fleeDirection.y;
-                }
-                
-                // Set flee target
-                userData.targetX = child.position.x + userData.fleeDirection.x * 3;
-                userData.targetY = child.position.y + userData.fleeDirection.y * 2;
-                
-            } else if (userData.changeDirectionTimer <= 0 || userData.panicLevel > 0.3) {
-                // Random panic movement or change direction
-                const angle = Math.random() * Math.PI * 2;
-                const distance = 1 + Math.random() * 3;
-                
-                userData.targetX = child.position.x + Math.cos(angle) * distance;
-                userData.targetY = child.position.y + Math.sin(angle) * distance;
-                userData.changeDirectionTimer = 0.5 + Math.random() * 1.5;
-            }
-            
-            // Clamp targets to screen bounds
-            userData.targetX = Math.max(-screenBounds.x, Math.min(screenBounds.x, userData.targetX));
-            userData.targetY = Math.max(screenBounds.minY, Math.min(screenBounds.y, userData.targetY));
-            
-            // Move toward target
-            const dx = userData.targetX - child.position.x;
-            const dy = userData.targetY - child.position.y;
-            const distance = Math.sqrt(dx * dx + dy * dy);
-            
-            if (distance > 0.1) {
-                const moveSpeed = userData.runSpeed * (1 + userData.panicLevel);
-                child.position.x += (dx / distance) * moveSpeed;
-                child.position.y += (dy / distance) * moveSpeed;
-                
-                // Smooth face movement direction
-                const targetRotation = Math.atan2(dx, dy);
-                child.rotation.y += (targetRotation - child.rotation.y) * 0.1 + Math.sin(time * 3) * userData.panicLevel * 0.1;
-            }
-            
-            // Keep children in bounds
-            child.position.x = Math.max(-screenBounds.x, Math.min(screenBounds.x, child.position.x));
-            child.position.y = Math.max(screenBounds.minY, Math.min(screenBounds.y, child.position.y));
-            
-            // Smooth Z movement for 3D panic
-            const targetZ = Math.sin(time * 0.5 + userData.animationOffset) * userData.panicLevel * 0.8;
-            child.position.z += (targetZ - child.position.z) * 0.1;
-            child.position.z = Math.max(-1.5, Math.min(1.5, child.position.z));
-            
-            // Smooth bobbing motion while running
-            const bobAmount = 0.08 + userData.panicLevel * 0.1;
-            const bobSpeed = 8 + userData.panicLevel * 4;
-            child.position.y += Math.sin(time * bobSpeed + userData.bobPhase) * bobAmount;
-            
-            // Enhanced panic animations
-            this.animateChild(child, time, userData.panicLevel);
-        });
-    }
-    
-    calculateChildPanicLevel(child) {
-        let panicLevel = 0;
-        const maxPanicDistance = 5;
-        
-        this.hogs.forEach(hog => {
-            const distance = child.position.distanceTo(hog.position);
-            if (distance < maxPanicDistance) {
-                const threatLevel = (maxPanicDistance - distance) / maxPanicDistance;
-                panicLevel = Math.max(panicLevel, threatLevel);
-            }
-        });
-        
-        return Math.min(panicLevel, 1);
-    }
-    
-    findNearestHog(child) {
-        let nearestHog = null;
-        let nearestDistance = Infinity;
-        
-        this.hogs.forEach(hog => {
-            const distance = child.position.distanceTo(hog.position);
-            if (distance < nearestDistance) {
-                nearestDistance = distance;
-                nearestHog = hog;
-            }
-        });
-        
-        return nearestHog ? { hog: nearestHog, distance: nearestDistance } : null;
-    }
-    
-    animateChild(child, time, panicLevel) {
-        const userData = child.userData;
-        
-        // Smooth panic rotation
-        child.rotation.x = Math.sin(time * (3 + panicLevel * 3) + userData.animationOffset) * 0.05 * (1 + panicLevel);
-        
-        // More dramatic arm swinging for panic
-        if (child.children.length > 6) {
-            const leftArm = child.children[3];
-            const rightArm = child.children[4];
-            
-            if (leftArm && rightArm) {
-                const armSwing = time * (12 + panicLevel * 8) + userData.animationOffset;
-                const armIntensity = 0.6 + panicLevel * 0.4;
-                
-                leftArm.rotation.z = Math.PI / 6 + Math.sin(armSwing) * armIntensity;
-                rightArm.rotation.z = -Math.PI / 6 - Math.sin(armSwing) * armIntensity;
-                leftArm.rotation.x = Math.sin(armSwing * 1.3) * 0.3 * (1 + panicLevel);
-                rightArm.rotation.x = -Math.sin(armSwing * 1.3) * 0.3 * (1 + panicLevel);
-            }
-        }
-        
-        // Leg movement for running (faster when panicked)
-        if (child.children.length > 8) {
-            const leftLeg = child.children[5];
-            const rightLeg = child.children[6];
-            
-            if (leftLeg && rightLeg) {
-                const legSwing = time * (10 + panicLevel * 8) + userData.animationOffset;
-                leftLeg.rotation.x = Math.sin(legSwing) * 0.5;
-                rightLeg.rotation.x = -Math.sin(legSwing) * 0.5;
-            }
-        }
-        
-        // Head movement - looking around frantically
-        if (child.children.length > 0) {
-            const head = child.children[0];
-            if (head) {
-                const headSpeed = 8 + panicLevel * 12;
-                head.rotation.y = Math.sin(time * headSpeed + userData.animationOffset) * 0.4 * (1 + panicLevel);
-                head.rotation.x = Math.sin(time * (headSpeed * 0.7) + userData.animationOffset) * 0.2;
-            }
-        }
-    }
-    
-    updateSpotlight() {
-        // Swing the spotlight back and forth
-        this.spotlightAngle += 0.02;
-        const swingRange = 6;
-        const targetX = Math.sin(this.spotlightAngle) * swingRange;
-        this.spotlightTarget.position.x = targetX;
-    }
-    
-    animate() {
-        requestAnimationFrame(() => this.animate());
-        
-        const time = Date.now() * 0.001;
-        
-        this.updatePlayer();
-        this.animatePlayer(time);
-        this.updateBullets();
-        this.updateHogs();
-        this.updateChildren();
-        this.updateSpotlight();
-        this.updateFog(time);
-        this.checkCollisions();
-        
+        this.updateCamera(dt);
         this.renderer.render(this.scene, this.camera);
-    }
-    
-    updateFog(time) {
-        // Create rolling fog effect like smoke machine
-        this.fogTime += 0.02;
-        const waveEffect = Math.sin(this.fogTime) * 0.03 + Math.cos(this.fogTime * 1.3) * 0.02;
-        const pulseFog = this.fogDensity + waveEffect;
-        this.scene.fog.density = Math.max(0.05, pulseFog);
-    }
-    
-    onWindowResize() {
-        this.camera.aspect = window.innerWidth / window.innerHeight;
-        this.camera.updateProjectionMatrix();
-        this.renderer.setSize(window.innerWidth, window.innerHeight);
     }
 }
 
-// Start the game when the page loads
-window.addEventListener('load', () => {
-    new HogInvaders();
-});
+window.addEventListener('load', () => { window.hogGame = new Game(); });
+})();

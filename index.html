@@ -1,4 +1,3 @@
-
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -6,85 +5,220 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Hog Invaders</title>
     <style>
-        body {
+        :root {
+            --ink: #f6ead0;
+            --amber: #ffb347;
+            --red: #e2483a;
+            --panel: rgba(14, 16, 28, 0.72);
+        }
+        * { box-sizing: border-box; }
+        html, body {
             margin: 0;
-            padding: 0;
-            background-color: #000;
+            height: 100%;
+            background: #070912;
             overflow: hidden;
-            font-family: Arial, sans-serif;
+            font-family: Rockwell, "Rockwell Nova", "Roboto Slab", Georgia, serif;
+            color: var(--ink);
+            user-select: none;
+            -webkit-user-select: none;
         }
-        #gameContainer {
-            position: relative;
-            width: 100vw;
-            height: 100vh;
+        #gameContainer { position: fixed; inset: 0; cursor: crosshair; }
+        #gameContainer canvas { display: block; }
+        #vignette {
+            position: fixed; inset: 0; pointer-events: none;
+            background: radial-gradient(ellipse at center, transparent 55%, rgba(0, 0, 0, 0.55) 100%);
         }
-        #ui {
+        #damage {
+            position: fixed; inset: 0; pointer-events: none; opacity: 0;
+            box-shadow: inset 0 0 140px 40px rgba(226, 72, 58, 0.75);
+            transition: opacity 0.5s ease-out;
+        }
+        #damage.on { opacity: 1; transition: none; }
+
+        /* ---------- HUD ---------- */
+        #hud { position: fixed; inset: 0; pointer-events: none; display: none; }
+        .hud-box {
             position: absolute;
-            top: 10px;
-            left: 10px;
-            color: white;
-            z-index: 100;
+            background: var(--panel);
+            border: 1px solid rgba(246, 234, 208, 0.18);
+            border-radius: 10px;
+            padding: 8px 14px;
+            text-shadow: 0 2px 0 rgba(0, 0, 0, 0.5);
         }
-        #instructions {
-            position: absolute;
-            bottom: 10px;
-            left: 10px;
-            color: white;
-            z-index: 100;
-            font-size: 12px;
+        .label { font-size: 11px; letter-spacing: 0.18em; text-transform: uppercase; opacity: 0.65; }
+        #scoreBox { top: 14px; left: 14px; min-width: 130px; }
+        #score { font-size: 30px; font-weight: 700; line-height: 1.1; font-variant-numeric: tabular-nums; }
+        #combo { font-size: 15px; color: var(--amber); height: 18px; font-weight: 700; }
+        #waveBox { top: 14px; left: 50%; transform: translateX(-50%); text-align: center; }
+        #wave { font-size: 22px; font-weight: 700; }
+        #hogsLeft { font-size: 12px; opacity: 0.75; }
+        #kidsBox { top: 14px; right: 14px; text-align: right; }
+        #kids { font-size: 26px; letter-spacing: 2px; line-height: 1.2; }
+        #kids span { display: inline-block; transition: opacity 0.3s, filter 0.3s; }
+        #kids span.lost { opacity: 0.18; filter: grayscale(1); }
+        #kids span.hurt2 { box-shadow: inset 0 -4px 0 -1px #e2a03a; }
+        #kids span.hurt1 { box-shadow: inset 0 -4px 0 -1px #e2483a; }
+        #kids span.carried { animation: blink 0.35s infinite alternate; }
+        @keyframes blink { from { transform: scale(1); filter: none; } to { transform: scale(1.3); filter: drop-shadow(0 0 6px #ff3b2f) saturate(2); } }
+        #ammoBox { bottom: 14px; left: 50%; transform: translateX(-50%); text-align: center; min-width: 190px; }
+        #shells { display: flex; gap: 5px; justify-content: center; margin: 4px 0 2px; height: 30px; align-items: flex-end; }
+        .shell {
+            width: 12px; height: 28px; border-radius: 3px 3px 2px 2px;
+            background: linear-gradient(#d8372c 0 68%, #d9b24a 68% 100%);
+            box-shadow: inset -3px 0 0 rgba(0, 0, 0, 0.22);
+            transition: opacity 0.12s, transform 0.12s;
         }
-        #gameOverPopup {
-            position: fixed;
-            top: 50%;
-            left: 50%;
-            transform: translate(-50%, -50%);
-            background: linear-gradient(135deg, #8B4513, #D2691E);
-            border: 3px solid #654321;
-            border-radius: 15px;
-            padding: 30px;
-            text-align: center;
-            color: white;
-            font-size: 24px;
-            z-index: 1000;
-            box-shadow: 0 0 20px rgba(0,0,0,0.8);
-            display: none;
+        .shell.spent { opacity: 0.16; transform: translateY(3px); }
+        #ammoNote { font-size: 12px; height: 15px; color: var(--amber); letter-spacing: 0.12em; }
+        #powerBar { height: 4px; border-radius: 2px; background: var(--amber); width: 0; margin: 3px auto 0; }
+        #help { bottom: 14px; left: 14px; font-size: 12px; line-height: 1.6; opacity: 0.75; }
+        #help b { color: var(--amber); font-weight: 700; }
+
+        #banner {
+            position: fixed; top: 24%; left: 0; right: 0; text-align: center;
+            font-size: 54px; font-weight: 700; letter-spacing: 0.06em;
+            text-shadow: 0 4px 0 rgba(0, 0, 0, 0.6), 0 0 30px rgba(255, 150, 60, 0.6);
+            pointer-events: none; opacity: 0; transform: scale(0.9);
+            transition: opacity 0.35s, transform 0.35s;
         }
-        #gameOverPopup h2 {
-            margin: 0 0 15px 0;
-            font-size: 32px;
-            text-shadow: 2px 2px 4px rgba(0,0,0,0.5);
+        #banner.show { opacity: 1; transform: scale(1); }
+        #banner small { display: block; font-size: 18px; letter-spacing: 0.2em; color: var(--amber); margin-top: 6px; }
+
+        .float {
+            position: fixed; pointer-events: none; font-weight: 700; font-size: 18px;
+            transform: translate(-50%, -50%); white-space: nowrap;
+            text-shadow: 0 2px 0 rgba(0, 0, 0, 0.7);
+            animation: floatUp 0.95s ease-out forwards;
         }
-        #gameOverPopup button {
-            background: #654321;
-            color: white;
-            border: 2px solid #8B4513;
-            border-radius: 8px;
-            padding: 12px 24px;
-            font-size: 18px;
-            cursor: pointer;
-            margin-top: 15px;
-            transition: background 0.3s;
+        .float.big { font-size: 26px; color: var(--amber); }
+        .float.bad { color: #ff6a5c; font-size: 22px; }
+        .float.good { color: #9be37a; font-size: 22px; }
+        @keyframes floatUp {
+            0% { opacity: 0; margin-top: 8px; }
+            15% { opacity: 1; }
+            100% { opacity: 0; margin-top: -54px; }
         }
-        #gameOverPopup button:hover {
-            background: #8B4513;
+
+        /* ---------- Overlays ---------- */
+        .overlay {
+            position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+            background: radial-gradient(ellipse at center, rgba(7, 9, 18, 0.45), rgba(7, 9, 18, 0.9));
+            text-align: center; z-index: 10;
         }
+        .overlay.hidden { display: none; }
+        .card { max-width: 560px; padding: 20px; }
+        h1 {
+            margin: 0; font-size: clamp(48px, 9vw, 92px); line-height: 0.95; letter-spacing: 0.02em;
+            color: #ffd9a0;
+            text-shadow: 0 5px 0 #7a2a16, 0 10px 0 rgba(0, 0, 0, 0.5), 0 0 60px rgba(255, 130, 40, 0.55);
+        }
+        h2 { margin: 0 0 6px; font-size: 44px; color: #ffd9a0; text-shadow: 0 4px 0 #7a2a16; }
+        .tag { margin: 16px 0 22px; font-size: 18px; opacity: 0.85; }
+        .keys { display: grid; grid-template-columns: auto auto; gap: 6px 16px; justify-content: center; text-align: left; font-size: 15px; margin-bottom: 26px; }
+        .keys b { color: var(--amber); text-align: right; }
+        button {
+            font: inherit; font-size: 22px; font-weight: 700; letter-spacing: 0.08em;
+            color: #2a1206; background: linear-gradient(#ffcb6b, #f08a2c);
+            border: 0; border-radius: 10px; padding: 14px 38px; cursor: pointer;
+            box-shadow: 0 5px 0 #8a3d10, 0 12px 24px rgba(0, 0, 0, 0.5);
+            transition: transform 0.08s, box-shadow 0.08s;
+        }
+        button:hover { transform: translateY(-2px); box-shadow: 0 7px 0 #8a3d10, 0 14px 26px rgba(0, 0, 0, 0.5); }
+        button:active { transform: translateY(3px); box-shadow: 0 2px 0 #8a3d10; }
+        .stats { display: flex; gap: 34px; justify-content: center; margin: 20px 0 28px; }
+        .stats div { font-size: 34px; font-weight: 700; }
+        .stats span { display: block; font-size: 11px; letter-spacing: 0.18em; text-transform: uppercase; opacity: 0.65; font-weight: 400; }
+        #newBest { color: var(--amber); height: 22px; letter-spacing: 0.15em; }
+        #hardLabel { display: inline-block; margin-top: 22px; font-size: 15px; cursor: pointer; opacity: 0.9; }
+        #hardLabel b { color: var(--red); }
+        #hardToggle { width: 17px; height: 17px; vertical-align: -3px; accent-color: var(--red); cursor: pointer; }
+        .buttons { display: flex; gap: 18px; justify-content: center; flex-wrap: wrap; }
+        button.alt { color: var(--ink); background: linear-gradient(#4a5578, #2c3350); box-shadow: 0 5px 0 #151a2e, 0 12px 24px rgba(0, 0, 0, 0.5); }
+        button.alt:hover { box-shadow: 0 7px 0 #151a2e, 0 14px 26px rgba(0, 0, 0, 0.5); }
+        button.alt:active { box-shadow: 0 2px 0 #151a2e; }
+        button small { display: block; font-size: 11px; letter-spacing: 0.14em; font-weight: 400; opacity: 0.75; margin-top: 2px; }
+
+        /* ---------- First-person extras ---------- */
+        #crosshair { position: fixed; left: 50%; top: 50%; width: 34px; height: 34px; margin: -17px 0 0 -17px; pointer-events: none; display: none; }
+        #crosshair::before, #crosshair::after { content: ""; position: absolute; background: rgba(255, 233, 168, 0.9); box-shadow: 0 0 3px rgba(0, 0, 0, 0.9); }
+        #crosshair::before { left: 16px; top: 0; width: 2px; height: 34px; clip-path: polygon(0 0, 100% 0, 100% 32%, 0 32%, 0 68%, 100% 68%, 100% 100%, 0 100%); }
+        #crosshair::after { top: 16px; left: 0; height: 2px; width: 34px; clip-path: polygon(0 0, 32% 0, 32% 100%, 68% 100%, 68% 0, 100% 0, 100% 100%, 0 100%); }
+        #minimap { position: fixed; right: 14px; bottom: 14px; width: 170px; height: 170px; pointer-events: none; display: none; }
+        body.fps #gameContainer { cursor: none; }
+        #pauseScreen { cursor: pointer; }
     </style>
 </head>
 <body>
-    <div id="gameContainer">
-        <div id="ui">
-            <div>Score: <span id="score">0</span></div>
-            <div>Children: <span id="children">5</span></div>
+    <div id="gameContainer"></div>
+    <div id="vignette"></div>
+    <div id="damage"></div>
+
+    <div id="hud">
+        <div class="hud-box" id="scoreBox">
+            <div class="label">Score</div>
+            <div id="score">0</div>
+            <div id="combo"></div>
         </div>
-        <div id="instructions">
-            Use ARROW KEYS or WASD to move, SPACEBAR to shoot
+        <div class="hud-box" id="waveBox">
+            <div id="wave">Wave 1</div>
+            <div id="hogsLeft"></div>
         </div>
-        <div id="gameOverPopup">
-            <h2 id="popupTitle">Game Over!</h2>
-            <p id="popupMessage">Score: <span id="finalScore">0</span></p>
-            <button onclick="location.reload()">Play Again</button>
+        <div class="hud-box" id="kidsBox">
+            <div class="label">Kids</div>
+            <div id="kids"></div>
+        </div>
+        <div class="hud-box" id="ammoBox">
+            <div id="shells"></div>
+            <div id="ammoNote"></div>
+            <div id="powerBar"></div>
+        </div>
+        <div class="hud-box" id="help">
+            <b>WASD</b> move &nbsp; <b>Mouse</b> aim &nbsp; <b>Click</b> shoot<br>
+            <b>R</b> reload &nbsp; <b>P</b> pause &nbsp; <b>M</b> mute
         </div>
     </div>
+    <div id="banner"></div>
+    <div id="crosshair"></div>
+    <canvas id="minimap" width="340" height="340"></canvas>
+
+    <div class="overlay" id="startScreen">
+        <div class="card">
+            <h1>HOG<br>INVADERS</h1>
+            <p class="tag">Something is grunting in the woods, and the kids are still by the campfire.</p>
+            <div class="keys">
+                <b>WASD / Arrows</b><span>Move</span>
+                <b>Mouse</b><span>Aim the shotgun (look around in first person)</span>
+                <b>Click / Space</b><span>Shoot (hold to keep firing)</span>
+                <b>R</b><span>Reload</span>
+            </div>
+            <div class="buttons">
+                <button id="startBtn">TOP-DOWN<small>CLASSIC VIEW</small></button>
+                <button id="startFpsBtn" class="alt">FIRST PERSON<small>IN THE DARK</small></button>
+            </div>
+            <label id="hardLabel"><input type="checkbox" id="hardToggle"> <b>Hard mode</b> &mdash; your pellets hurt the kids too</label>
+        </div>
+    </div>
+
+    <div class="overlay hidden" id="pauseScreen">
+        <div class="card"><h2>Paused</h2><p class="tag">Press P or click to get back to it.</p></div>
+    </div>
+
+    <div class="overlay hidden" id="gameOverScreen">
+        <div class="card">
+            <h2>The hogs took them all</h2>
+            <div id="newBest"></div>
+            <div class="stats">
+                <div><span>Score</span><b id="finalScore">0</b></div>
+                <div><span>Wave</span><b id="finalWave">1</b></div>
+                <div><span>Best</span><b id="bestScore">0</b></div>
+            </div>
+            <div class="buttons">
+                <button id="restartBtn">PLAY AGAIN</button>
+                <button id="menuBtn" class="alt">MENU</button>
+            </div>
+        </div>
+    </div>
+
     <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
     <script src="game.js"></script>
 </body>
