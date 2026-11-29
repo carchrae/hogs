@@ -859,9 +859,12 @@ class Game {
         this.tossed = [];
         this.hogs = []; this.corpses = []; this.kids = []; this.pellets = []; this.pickups = []; this.particles = []; this.queue = [];
 
+        // Two of the five kids are vegetarian for the whole game; the rest love bacon.
+        const vegOne = Math.floor(Math.random() * 5), vegTwo = (vegOne + 1 + Math.floor(Math.random() * 4)) % 5;
         for (let i = 0; i < 5; i++) {
             const a = i / 5 * TAU + 0.6;
             const kid = {
+                veg: i === vegOne || i === vegTwo,
                 i, mesh: buildKid(i), hx: Math.cos(a) * 2.4, hz: Math.sin(a) * 2.4,
                 state: 'idle', gone: false, hp: KID_HP, hurt: 0, rot: 0, safe: 0, phase: rand(0, TAU), moving: 0, scared: 0, helpT: 0, arghT: rand(0.2, 1.2), bubble: null, bubbleT: 0
             };
@@ -1708,9 +1711,20 @@ class Game {
         this.loseKid(kid, 'You shot a kid!');
     }
 
+    // Things a carried kid might say. Vegetarians and bacon lovers each stick to their own lines.
     jokesFor(kid) {
-        return ["But I'm a vegetarian!", "I'm not even tasty!", isGirl(kid.i) ? 'Take my brother instead!' : 'Take my sister instead!',
-            'I have homework to do!', 'Bad piggy! Bad piggy!', 'Mommy, help!', 'I only had one hot dog!'];
+        const shared = ["I'm not even tasty!", isGirl(kid.i) ? 'Take my brother instead!' : 'Take my sister instead!',
+            'I have homework to do!', 'Bad piggy! Bad piggy!', 'Mommy, help!'];
+        return shared.concat(kid.veg
+            ? ["But I'm a vegetarian!", 'I never ate any of you!', "I'm on your side!"]
+            : ['I only had one hot dog!', 'It was just one sandwich!']);
+    }
+
+    // Things a kid might say while the bacon cooks.
+    baconLinesFor(kid) {
+        return kid.veg
+            ? ['None for me, I am a vegetarian.', 'Poor piggies...', "I'll just have toast.", 'Is there a veggie option?', 'Can we grill some corn?']
+            : ['Bacon!', 'Yum!', 'Smells so good!', 'Is it ready yet?', 'Extra crispy, please!', 'Revenge is tasty!', 'Dibs on the big one!'];
     }
 
     // Show a speech bubble over a kid for a moment.
@@ -1930,8 +1944,7 @@ class Game {
                 if (this.baconT <= 0) {
                     this.baconT = rand(1.3, 2.2);
                     const k = pick(this.kids.filter(c => !c.gone && c.state === 'idle'));
-                    if (k) this.say(k, pick(['Bacon!', 'Yum!', 'Smells so good!', 'Is it ready yet?', 'Extra crispy, please!',
-                        'Revenge is tasty!', 'Dibs on the big one!', 'None for me, I am a vegetarian.', 'Best camping trip ever!']), 1.6);
+                    if (k) this.say(k, Math.random() < 0.12 ? 'Best camping trip ever!' : pick(this.baconLinesFor(k)), 1.6);
                 }
             }
         }
@@ -2109,12 +2122,12 @@ class Game {
         });
         if (Math.random() < dt * 9) this.burst(rand(-0.3, 0.3), 0.8, rand(-0.3, 0.3), 1, 'ember', 0.5, 1.4, 0.06);
 
-        // Bacon pan: held by the farmer while cooking. It only sizzles and steams near the fire.
+        // Bacon pan: held by the farmer while cooking. It only sizzles and steams once it is over the fire.
         const p = this.player;
         const cooking = this.cooking && this.state === 'playing';
         this.panK += ((cooking ? 1 : 0) - this.panK) * Math.min(1, dt * 10);
         const holding = this.panK > 0.05;
-        const nearFire = cooking && Math.hypot(p.x, p.z) < 3.6;
+        const nearFire = cooking && this.overFire > 0.7;   // only once the pan is actually held over the flames
         p.mesh.userData.gun.visible = this.vmGun.visible = !holding;
         for (const pan of [this.heldPan, this.vmPan]) {
             pan.visible = holding;
