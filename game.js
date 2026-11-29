@@ -880,7 +880,6 @@ class Game {
         this.score = 0; this.combo = 0; this.comboT = 0;
         this.wave = 0; this.intermission = 1.6; this.spawnT = 0; this.gruntT = 3;
         this.cooking = false; this.baconT = 0;
-        this.autoCook = false;   // the farmer walks himself to the fire to cook, until the player moves
         this.overFire = 0;       // 0..1, how far the pan is held out over the flames
         this.syncMeshes(0);
         this.updateHud();
@@ -1247,7 +1246,7 @@ class Game {
         let iz = (k.KeyS || k.ArrowDown ? 1 : 0) - (k.KeyW || k.ArrowUp ? 1 : 0);
         const len = Math.hypot(ix, iz);
         p.stun = Math.max(0, p.stun - dt);
-        p.moving = len > 0 && p.stun <= 0;
+        p.moving = len > 0 && p.stun <= 0 && !this.cooking;   // the game moves the farmer while he cooks
         if (p.moving) {
             if (this.fpsView) {
                 // Move relative to where we are looking: W forward, D strafe right.
@@ -1260,12 +1259,11 @@ class Game {
             p.z += iz / len * speed * dt;
             p.walk += dt * 13;
         }
-        // Bacon time: walk to a spot beside the campfire and face it, unless the player takes over.
+        // Bacon time: the game takes over, walks the farmer to a spot beside the campfire and faces him at it.
+        // The player gets control back when the hogs arrive (stopCooking).
         let atFire = false;
-        if (this.cooking && this.autoCook) {
-            if (len > 0) {
-                this.autoCook = false;
-            } else if (p.stun <= 0) {
+        if (this.cooking) {
+            if (p.stun <= 0) {
                 const dx = COOK_SPOT.x - p.x, dz = COOK_SPOT.z - p.z, d = Math.hypot(dx, dz);
                 atFire = d < 0.15;
                 if (!atFire) {
@@ -1291,7 +1289,7 @@ class Game {
         this.pushOut(p, 0.42);
 
         const want = Math.atan2(this.aim.x - p.x, this.aim.z - p.z);
-        if (p.stun <= 0 && !this.fpsView && !(this.cooking && this.autoCook)) p.rot = angleLerp(p.rot, want, Math.min(1, dt * 22));
+        if (p.stun <= 0 && !this.fpsView && !this.cooking) p.rot = angleLerp(p.rot, want, Math.min(1, dt * 22));
 
         p.cooldown = Math.max(0, p.cooldown - dt);
         p.recoil = Math.max(0, p.recoil - dt * 6);
@@ -1323,8 +1321,8 @@ class Game {
                 }
             }
         }
-        const wantFire = this.firing || k.Space || this.fireBuffer > 0;
-        if (wantFire && this.cooking) { this.stopCooking(); this.fireBuffer = 0; }   // shooting means dropping the pan first
+        if (this.cooking) this.fireBuffer = 0;
+        const wantFire = !this.cooking && (this.firing || k.Space || this.fireBuffer > 0);   // no shooting with a pan in hand
         if (wantFire && p.cooldown <= 0 && p.stun <= 0) {
             if (p.rapid > 0 || !p.reloading) this.shoot();
             else if (w.shellTime && p.shells > 0 && this.fireBuffer > 0) this.shoot();   // a fresh click interrupts the reload
@@ -1493,7 +1491,28 @@ class Game {
         this.burst(h.x, 0.6, h.z, 9, 'blood', 4, 0.7, 0.13, dx * 0.5, dz * 0.5);
         this.burst(h.x, 0.2, h.z, 5, 'dust', 2.5, 0.6, 0.16);
         const fling = (3 + knock * 1.2) / h.cfg.scale;
-        this.corpses.push({ mesh: h.mesh, t: 0, vx: dx * fling, vz: dz * fling, scale: h.cfg.scale, spin: rand(-1, 1) });
+        if (h.burn > 0) {
+            // A hog that dies on fire pops into a shower of bacon.
+            this.scene.remove(h.mesh);
+            const n = Math.min(Math.round(5 * h.cfg.scale + 1), Math.max(0, 90 - this.tossed.length));
+            for (let i = 0; i < n; i++) {
+                const strip = buildBacon();
+                strip.scale.setScalar(1.1);
+                strip.position.set(h.x, 0.6 * h.cfg.scale, h.z);
+                strip.rotation.y = rand(0, TAU);
+                this.scene.add(strip);
+                this.tossed.push({ mesh: strip, vx: rand(-3.5, 3.5), vy: rand(5, 9.5), vz: rand(-3.5, 3.5), sx: rand(-9, 9), sz: rand(-9, 9) });
+            }
+            this.burst(h.x, 0.7, h.z, 8, 'ember', 5, 0.6, 0.14);
+            this.burst(h.x, 0.8, h.z, 5, 'smoke', 2, 0.9, 0.3);
+            this.flash.color.setHex(0xff9a4a);
+            this.flash.position.set(h.x, 1.2, h.z);
+            this.flash.intensity = Math.max(this.flash.intensity, 5);
+            this.flash.distance = 12;
+            this.sound.burst(0.5, 0.18, 1400, 200);
+        } else {
+            this.corpses.push({ mesh: h.mesh, t: 0, vx: dx * fling, vz: dz * fling, scale: h.cfg.scale, spin: rand(-1, 1) });
+        }
         // Kills level the current gun up.
         const p = this.player;
         p.gunKills++;
@@ -1536,6 +1555,13 @@ class Game {
     updateTossed(dt) {
         for (let i = this.tossed.length - 1; i >= 0; i--) {
             const q = this.tossed[i], m = q.mesh;
+            if (q.rest !== undefined) {
+                // Bacon lies on the ground for a moment, then shrinks away.
+                q.rest -= dt;
+                if (q.rest < 0.4) m.scale.multiplyScalar(Math.max(0, 1 - dt * 6));
+                if (q.rest <= 0) { this.scene.remove(m); this.tossed.splice(i, 1); }
+                continue;
+            }
             q.vy -= 20 * dt;
             m.position.x += q.vx * dt; m.position.y += q.vy * dt; m.position.z += q.vz * dt;
             m.rotation.x += q.sx * dt; m.rotation.z += q.sz * dt;
@@ -1544,9 +1570,13 @@ class Game {
                     this.burst(m.position.x, 0.15, m.position.z, 5, 'dust', 2.5, 0.5, 0.14);
                     this.sound.tone(0.25, 0.35, 900, 860, 'square');
                     this.sound.tone(0.15, 0.5, 1350, 1300, 'triangle');
+                    this.scene.remove(m);
+                    this.tossed.splice(i, 1);
+                } else {
+                    m.position.y = 0.04;
+                    m.rotation.x = 0; m.rotation.z = 0;
+                    q.rest = 2.2;
                 }
-                this.scene.remove(m);
-                this.tossed.splice(i, 1);
             }
         }
     }
@@ -1887,7 +1917,7 @@ class Game {
             this.banner('Wave ' + this.wave + ' cleared', alive + ' kids safe  +' + bonus);
             this.intermission = 5;
             // Victory bacon, cooked until the next hogs show up.
-            if (alive > 0) { this.cooking = true; this.autoCook = true; this.baconT = 0.8; }
+            if (alive > 0) { this.cooking = true; this.baconT = 0.8; }
         }
 
         if (this.cooking) {
