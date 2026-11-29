@@ -43,6 +43,7 @@ const WEAPONS = [
 ];
 const KID_HP = 3;         // pellets a kid can take from the player before going down
 const TAU = Math.PI * 2;
+const COOK_SPOT = { x: 1.45, z: 0 };   // where the farmer stands to fry bacon: beside the fire, side-on to the camera
 
 const HOG_TYPES = {
     hog:    { scale: 1.0,  hp: 3,  speed: 2.3,  turn: 4, zig: 0.25, color: 0xc98f7e, dark: 0x8f5d50, score: 10, drop: 0.06 },
@@ -879,6 +880,8 @@ class Game {
         this.score = 0; this.combo = 0; this.comboT = 0;
         this.wave = 0; this.intermission = 1.6; this.spawnT = 0; this.gruntT = 3;
         this.cooking = false; this.baconT = 0;
+        this.autoCook = false;   // the farmer walks himself to the fire to cook, until the player moves
+        this.overFire = 0;       // 0..1, how far the pan is held out over the flames
         this.syncMeshes(0);
         this.updateHud();
     }
@@ -1257,6 +1260,29 @@ class Game {
             p.z += iz / len * speed * dt;
             p.walk += dt * 13;
         }
+        // Bacon time: walk to a spot beside the campfire and face it, unless the player takes over.
+        let atFire = false;
+        if (this.cooking && this.autoCook) {
+            if (len > 0) {
+                this.autoCook = false;
+            } else if (p.stun <= 0) {
+                const dx = COOK_SPOT.x - p.x, dz = COOK_SPOT.z - p.z, d = Math.hypot(dx, dz);
+                atFire = d < 0.15;
+                if (!atFire) {
+                    const step = Math.min(5.5 * dt, d);
+                    p.x += dx / d * step; p.z += dz / d * step;
+                    p.walk += dt * 13;
+                    p.moving = true;
+                }
+                // Top-down: keep facing the fire. First person: turn and look down at it on the way, then look freely.
+                if (!this.fpsView || !atFire) {
+                    const face = d > 0.6 ? Math.atan2(dx, dz) : Math.atan2(-p.x, -p.z);
+                    p.rot = angleLerp(p.rot, face, Math.min(1, dt * 9));
+                    if (this.fpsView) this.pitch += (-0.5 - this.pitch) * Math.min(1, dt * 4);
+                }
+            }
+        }
+        this.overFire += ((atFire ? 1 : 0) - this.overFire) * Math.min(1, dt * 8);
         p.x += p.kx * dt; p.z += p.kz * dt;
         const decay = Math.exp(-6 * dt);
         p.kx *= decay; p.kz *= decay;
@@ -1265,7 +1291,7 @@ class Game {
         this.pushOut(p, 0.42);
 
         const want = Math.atan2(this.aim.x - p.x, this.aim.z - p.z);
-        if (p.stun <= 0 && !this.fpsView) p.rot = angleLerp(p.rot, want, Math.min(1, dt * 22));
+        if (p.stun <= 0 && !this.fpsView && !(this.cooking && this.autoCook)) p.rot = angleLerp(p.rot, want, Math.min(1, dt * 22));
 
         p.cooldown = Math.max(0, p.cooldown - dt);
         p.recoil = Math.max(0, p.recoil - dt * 6);
@@ -1861,7 +1887,7 @@ class Game {
             this.banner('Wave ' + this.wave + ' cleared', alive + ' kids safe  +' + bonus);
             this.intermission = 5;
             // Victory bacon, cooked until the next hogs show up.
-            if (alive > 0) { this.cooking = true; this.baconT = 0.8; }
+            if (alive > 0) { this.cooking = true; this.autoCook = true; this.baconT = 0.8; }
         }
 
         if (this.cooking) {
@@ -2063,8 +2089,10 @@ class Game {
         for (const pan of [this.heldPan, this.vmPan]) {
             pan.visible = holding;
             if (!holding) continue;
-            const base = pan === this.heldPan ? 0.8 : 0.3;
+            const base = pan === this.heldPan ? 0.8 + this.overFire * 0.25 : 0.3;
             pan.scale.setScalar(base * this.panK);
+            // Reach the pan out over the flames once standing at the fire.
+            if (pan === this.heldPan) pan.position.set(0.1, 1.2 + this.overFire * 0.12, 1.05 + this.overFire * 0.35);
             pan.userData.bacon.forEach((b, i) => {
                 const k = nearFire ? 1 : 0.2;
                 b.rotation.z = Math.sin(t * 13 + i * 2.1) * 0.07 * k;
@@ -2072,7 +2100,8 @@ class Game {
             });
         }
         if (nearFire && Math.random() < dt * 7) {
-            this.burst(p.x + Math.sin(p.rot) * 1.0 + rand(-0.25, 0.25), 1.4, p.z + Math.cos(p.rot) * 1.0 + rand(-0.25, 0.25), 1, 'smoke', 0.3, 1.1, 0.12);
+            const reach = 1.0 + this.overFire * 0.35;
+            this.burst(p.x + Math.sin(p.rot) * reach + rand(-0.25, 0.25), 1.5, p.z + Math.cos(p.rot) * reach + rand(-0.25, 0.25), 1, 'smoke', 0.3, 1.1, 0.12);
         }
         this.sound.sizzle(nearFire);
         this.sound.flame(this.state === 'playing' && p.flameT > 0);
