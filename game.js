@@ -531,8 +531,9 @@ class Game {
         this.heldPan.visible = this.vmPan.visible = false;
         this.panK = 0;
         this.tossed = [];
-        this.reset();
         this.bindInput();
+        this.bindTouch();
+        this.reset();
 
         this.last = performance.now();
         requestAnimationFrame(t => this.loop(t));
@@ -557,11 +558,13 @@ class Game {
 
         this.camera = new THREE.PerspectiveCamera(46, window.innerWidth / window.innerHeight, 0.5, 120);
         this.camTarget = new THREE.Vector3(0, 0, 0);
+        this.zoom = 1;
         this.raycaster = new THREE.Raycaster();
         this.groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
 
         window.addEventListener('resize', () => {
             this.camera.aspect = window.innerWidth / window.innerHeight;
+            this.fitCamera();
             this.camera.updateProjectionMatrix();
             this.renderer.setSize(window.innerWidth, window.innerHeight);
         });
@@ -833,6 +836,7 @@ class Game {
         const el = this.$('gameContainer');
         el.addEventListener('mousedown', e => {
             if (e.button !== 0) return;
+            this.setTouch(false);   // touches on the playfield never produce mouse events, so this is a real mouse
             if (this.fpsView && this.state === 'playing' && !document.pointerLockElement) this.lockPointer();
             this.firing = true;
             this.fireBuffer = 0.25;   // remember the click briefly so it can interrupt a reload or land right after the cooldown
@@ -847,8 +851,157 @@ class Game {
         }, { passive: true });
     }
 
+    // ------------------------------------------------------------ touch
+    setTouch(on) {
+        if (this.touch === on) return;
+        this.touch = on;
+        document.body.classList.toggle('touch', on);
+        this.fitCamera();
+    }
+
+    // Two thumbs: the left one is a floating move stick. The right one is an aim-and-fire stick in the
+    // top-down view one finger shoots and two fingers move; first person gets a look pad plus FIRE button.
+    bindTouch() {
+        const R = 46;
+        this.touch = false;
+        this.moveStick = { id: null, ox: 0, oy: 0, x: 0, y: 0 };
+        this.aimStick = { id: null, ox: 0, oy: 0, x: 0, y: 0, moved: false };
+        this.looks = new Map();   // finger id -> last position, for first-person look
+        this.fireId = null;
+        this.zoomStep = 0;
+        const el = this.$('gameContainer'), fire = this.$('fireBtn');
+        const aimAt = (x, y) => this.mouse.set(x / window.innerWidth * 2 - 1, -(y / window.innerHeight) * 2 + 1);
+        // Top-down: one finger shoots where it touches, two fingers together drag the farmer around.
+        this.fingers = new Map();
+        this.twoMove = false;
+        let fireTimer = 0;
+        const centre = () => {
+            let x = 0, y = 0;
+            for (const f of this.fingers.values()) { x += f.x; y += f.y; }
+            return { x: x / this.fingers.size, y: y / this.fingers.size };
+        };
+        const topBegin = (id, x, y) => {
+            this.fingers.set(id, { x, y });
+            if (this.fingers.size >= 2) {
+                clearTimeout(fireTimer);
+                this.firing = false; this.aimStick.id = null; this.twoMove = true;
+                const c = centre();
+                Object.assign(this.moveStick, { id: 'two', ox: c.x, oy: c.y, x: 0, y: 0 });
+            } else if (!this.twoMove) {
+                this.aimStick.id = id;
+                aimAt(x, y);
+                // Wait a moment before firing, in case a second finger is about to land.
+                clearTimeout(fireTimer);
+                fireTimer = setTimeout(() => { if (this.aimStick.id === id && this.state === 'playing') this.firing = true; }, 90);
+            }
+        };
+        const topEnd = id => {
+            if (!this.fingers.delete(id)) return;
+            if (this.twoMove) {
+                if (this.fingers.size < 2) Object.assign(this.moveStick, { id: null, x: 0, y: 0 });
+                if (this.fingers.size === 0) this.twoMove = false;
+            } else if (this.aimStick.id === id) {
+                clearTimeout(fireTimer);
+                if (!this.firing) this.fireBuffer = 0.25;   // a quick tap: one shot
+                this.firing = false; this.aimStick.id = null;
+            }
+        };
+        const begin = (e, onFire) => {
+            if (e.cancelable) e.preventDefault();
+            this.setTouch(true);
+            if (this.state !== 'playing') return;
+            for (const t of e.changedTouches) {
+                const id = t.identifier, x = t.clientX, y = t.clientY;
+                if (onFire) {
+                    this.fireId = id; this.firing = true; this.fireBuffer = 0.25;
+                    this.looks.set(id, { x, y });
+                    fire.classList.add('on');
+                } else if (!this.fpsView) {
+                    topBegin(id, x, y);
+                } else if (this.moveStick.id === null && x < window.innerWidth / 2) {
+                    Object.assign(this.moveStick, { id, ox: x, oy: y, x: 0, y: 0 });
+                } else {
+                    this.looks.set(id, { x, y });
+                }
+            }
+            this.drawSticks();
+        };
+        el.addEventListener('touchstart', e => begin(e, false), { passive: false });
+        fire.addEventListener('touchstart', e => begin(e, true), { passive: false });
+        window.addEventListener('touchstart', () => this.setTouch(true), { passive: true, capture: true });
+        window.addEventListener('touchmove', e => {
+            for (const t of e.changedTouches) {
+                const id = t.identifier;
+                if (this.aimStick.id === id) aimAt(t.clientX, t.clientY);
+                const f = this.fingers.get(id);
+                if (f) { f.x = t.clientX; f.y = t.clientY; }
+                const two = f && this.moveStick.id === 'two' && this.fingers.size >= 2;
+                const c = two ? centre() : { x: t.clientX, y: t.clientY };
+                for (const s of [this.moveStick]) {
+                    if (s.id !== id && !two) continue;
+                    let dx = c.x - s.ox, dy = c.y - s.oy;
+                    const d = Math.hypot(dx, dy);
+                    if (d > R) {   // drag the stick's centre along so the thumb never runs off it
+                        s.ox += dx * (1 - R / d); s.oy += dy * (1 - R / d);
+                        dx *= R / d; dy *= R / d;
+                    }
+                    s.x = dx / R; s.y = dy / R;
+                }
+                const l = this.looks.get(id);
+                if (l) {
+                    if (this.fpsView && this.state === 'playing' && this.player.stun <= 0) {
+                        const mx = t.clientX - l.x, my = t.clientY - l.y;
+                        this.sway = clamp(this.sway + mx * 0.001, -0.12, 0.12);
+                        this.player.rot -= mx * 0.0058;
+                        this.pitch = clamp(this.pitch - my * 0.0045, -1.15, 1.15);
+                    }
+                    l.x = t.clientX; l.y = t.clientY;
+                }
+            }
+            this.drawSticks();
+        }, { passive: true });
+        const end = e => {
+            for (const t of e.changedTouches) {
+                const id = t.identifier;
+                if (this.moveStick.id === id) Object.assign(this.moveStick, { id: null, x: 0, y: 0 });
+                topEnd(id);
+                this.looks.delete(id);
+                if (this.fireId === id) { this.fireId = null; this.firing = false; fire.classList.remove('on'); }
+            }
+            this.drawSticks();
+        };
+        window.addEventListener('touchend', end);
+        window.addEventListener('touchcancel', end);
+        const tap = (name, fn) => this.$(name).addEventListener('pointerdown', e => { e.preventDefault(); fn(); });
+        tap('pauseBtn', () => this.togglePause());
+        tap('reloadBtn', () => { if (this.state === 'playing') this.reload(); });
+        tap('swapBtn', () => { if (this.state === 'playing') this.cycleGun(1); });
+        tap('zoomBtn', () => { this.zoomStep = (this.zoomStep + 1) % 3; });
+        if (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) this.setTouch(true);
+    }
+
+    drawSticks() {
+        for (const [name, s] of [['stickL', this.moveStick]]) {
+            const el = this.$(name), on = s.id !== null;
+            el.classList.toggle('on', on);
+            el.style.left = on ? (s.ox - 46) + 'px' : '';
+            el.style.top = on ? (s.oy - 46) + 'px' : '';
+            el.style.right = el.style.bottom = on ? 'auto' : '';
+            el.lastElementChild.style.transform = on ? `translate(${s.x * 30}px, ${s.y * 30}px)` : '';
+        }
+    }
+
+    // Narrow (portrait) screens need a wider lens in first person and a higher camera top-down.
+    fitCamera() {
+        const aspect = window.innerWidth / window.innerHeight;
+        this.camera.fov = this.fpsView ? (aspect < 1 ? 95 : 72) : 46;
+        this.camera.updateProjectionMatrix();
+    }
+
     // ------------------------------------------------------------ flow
     reset() {
+        this.fingers.clear(); this.twoMove = false; this.aimStick.id = null;
+        Object.assign(this.moveStick, { id: null, x: 0, y: 0 });
         for (const h of this.hogs) this.scene.remove(h.mesh);
         for (const c of this.corpses) this.scene.remove(c.mesh);
         for (const k of this.kids) { this.scene.remove(k.mesh); if (k.bubble) k.bubble.remove(); }
@@ -900,6 +1053,14 @@ class Game {
         this.$('hud').style.display = 'block';
         this.applyView(this.mode === 'fps');
         if (this.fpsView) this.lockPointer();
+        if (this.touch) {
+            // Phones: go fullscreen where the browser allows it, to get the address bar out of the way.
+            const root = document.documentElement;
+            try {
+                const r = !document.fullscreenElement && root.requestFullscreen && root.requestFullscreen();
+                if (r && r.catch) r.catch(() => {});
+            } catch (e) { /* not allowed here; play in the page */ }
+        }
     }
 
     toMenu() {
@@ -920,14 +1081,13 @@ class Game {
         this.$('crosshair').style.display = fps ? 'block' : 'none';
         this.$('minimap').style.display = fps ? 'block' : 'none';
         document.body.classList.toggle('fps', fps);
-        this.camera.fov = fps ? 72 : 46;
         this.camera.near = fps ? 0.06 : 0.5;
-        this.camera.updateProjectionMatrix();
+        this.fitCamera();
     }
 
     lockPointer() {
         const el = this.renderer.domElement;
-        if (!el.requestPointerLock) return;
+        if (this.touch || !el.requestPointerLock) return;
         try {
             const r = el.requestPointerLock();
             if (r && r.catch) r.catch(() => {});
@@ -1247,9 +1407,10 @@ class Game {
         const p = this.player, k = this.keys;
         let ix = (k.KeyD || k.ArrowRight ? 1 : 0) - (k.KeyA || k.ArrowLeft ? 1 : 0);
         let iz = (k.KeyS || k.ArrowDown ? 1 : 0) - (k.KeyW || k.ArrowUp ? 1 : 0);
+        ix += this.moveStick.x; iz += this.moveStick.y;   // touch stick, analog
         const len = Math.hypot(ix, iz);
         p.stun = Math.max(0, p.stun - dt);
-        p.moving = len > 0 && p.stun <= 0 && !this.cooking;   // the game moves the farmer while he cooks
+        p.moving = len > 0.12 && p.stun <= 0 && !this.cooking;   // the game moves the farmer while he cooks
         if (p.moving) {
             if (this.fpsView) {
                 // Move relative to where we are looking: W forward, D strafe right.
@@ -1257,7 +1418,7 @@ class Game {
                 const wx = -fz * ix - fx * iz, wz = fx * ix - fz * iz;
                 ix = wx; iz = wz;
             }
-            const speed = (p.reloading ? 5.2 : 6.2) * (this.fpsView ? 0.9 : 1);
+            const speed = (p.reloading ? 5.2 : 6.2) * (this.fpsView ? 0.9 : 1) * Math.min(1, len);
             p.x += ix / len * speed * dt;
             p.z += iz / len * speed * dt;
             p.walk += dt * 13;
@@ -2168,6 +2329,12 @@ class Game {
 
     updateCamera(dt) {
         const p = this.player;
+        // Top-down: pull the camera back on narrow screens so the camp still fits; ZOOM steps it out or in.
+        const aspect = window.innerWidth / window.innerHeight;
+        const wantZoom = this.fpsView ? 1 : clamp(0.95 / aspect, 1, 2) * [1, 1.45, 0.75][this.zoomStep];
+        this.zoom += (wantZoom - this.zoom) * Math.min(1, dt * 6);
+        const zoom = this.zoom;
+        this.scene.fog.density = 0.03 / zoom;
         if (this.fpsView) {
             this.shake = Math.max(0, this.shake - dt * 2.4);
             const s = this.shake * this.shake * 0.12;
@@ -2183,14 +2350,15 @@ class Game {
             return;
         }
         const playing = this.state === 'playing' || this.state === 'paused';
-        const tx = playing ? p.x * 0.55 : Math.sin(this.time * 0.15) * 1.5;
-        const tz = playing ? p.z * 0.55 : 0;
+        const follow = aspect < 1 ? 0.9 : 0.55;   // a narrow view has to stay on the farmer
+        const tx = playing ? p.x * follow : Math.sin(this.time * 0.15) * 1.5;
+        const tz = playing ? p.z * follow : 0;
         const k = Math.min(1, dt * 4);
         this.camTarget.x += (tx - this.camTarget.x) * k;
         this.camTarget.z += (tz - this.camTarget.z) * k;
         this.shake = Math.max(0, this.shake - dt * 2.4);
         const s = this.shake * this.shake * 0.9;
-        this.camera.position.set(this.camTarget.x + rand(-s, s), 18.5 + rand(-s, s), this.camTarget.z + 12.5 + rand(-s, s));
+        this.camera.position.set(this.camTarget.x + rand(-s, s), 18.5 * zoom + rand(-s, s), this.camTarget.z + 12.5 * zoom + rand(-s, s));
         this.camera.lookAt(this.camTarget.x, 0, this.camTarget.z + 0.6);
         this.camera.updateMatrixWorld();
 
